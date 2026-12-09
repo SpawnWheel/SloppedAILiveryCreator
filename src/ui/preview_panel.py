@@ -78,26 +78,21 @@ class PreviewPanel(QGroupBox):
         layout.addLayout(toolbar)
         layout.addWidget(self.canvas, 1)
 
-        # 3. Viewport Controls Row: Finish + Resolution + Wireframe Overlay + Load Existing
-        vp_controls = QHBoxLayout()
-        vp_controls.setSpacing(8)
-
-        finish_label = QLabel("Gloss:")
-        finish_label.setStyleSheet("color: #b0b0b0; font-size: 11px; font-weight: bold;")
-        vp_controls.addWidget(finish_label)
-
+        # 3. Gloss level. It only affects the installed texture (never the AI image), so it is SHOWN on the
+        #    Install & Export tab next to Base Livery - the main window moves these two widgets there.
         self.combo_finish = QComboBox()
         for finish in FINISH_ALPHA_MAP.keys():
             self.combo_finish.addItem(finish)
         self.combo_finish.setCurrentText(normalize_finish(config.get("default_finish", DEFAULT_FINISH)))
         self.combo_finish.setToolTip(
             "How glossy the paint looks in game (written into the texture's alpha channel on install).\n\n"
-            "This is NOT the same as the Base Livery (Install & Export tab):\n"
+            "Works together with the Base Livery right above it:\n"
             "  • Base Livery = which stock paint shader the car uses (normal, Matte, Chrome, Metallic...\n"
             "    whatever that car offers) plus every texture you don't replace (rims, glass...).\n"
             "  • Gloss = how strongly that base paint's shine shows on your design.\n\n"
-            "Gloss 255 · Semi-Gloss 210 · Satin 170 · Matte 80.\n"
-            "Want chrome or metallic? Pick a Chrome/Metallic base livery if the car has one and leave this on Gloss.\n"
+            "Gloss 255 · Semi-Gloss 210 · Satin 170 · Matte 80 (normal 'Default' base only).\n\n"
+            "Metallic / Matte: pick that Base Livery - the whole car then gets the effect (this setting is not used).\n"
+            "Chrome: set a layer's Finish to Chrome in the Paint Editor (Properties panel).\n"
             "It does not change the AI image - the AI always paints flat colour."
         )
         self.combo_finish.currentTextChanged.connect(self._on_finish_changed)
@@ -114,29 +109,15 @@ class PreviewPanel(QGroupBox):
             }
             """
         )
-        vp_controls.addWidget(self.combo_finish)
 
         # Shows which base paint the gloss is applied on, so the two settings read as one thing
         self.lbl_base_hint = QLabel("")
         self.lbl_base_hint.setStyleSheet("color: #7d8594; font-size: 10px;")
         self.lbl_base_hint.setToolTip(self.combo_finish.toolTip())
-        vp_controls.addWidget(self.lbl_base_hint)
 
-        res_badge = QLabel("4K (4096px)")
-        res_badge.setStyleSheet(
-            """
-            QLabel {
-                background-color: #1a2736;
-                color: #64b5f6;
-                border: 1px solid #234b73;
-                border-radius: 4px;
-                padding: 3px 6px;
-                font-size: 10px;
-                font-weight: bold;
-            }
-            """
-        )
-        vp_controls.addWidget(res_badge)
+        # Viewport row: wireframe overlay + open in Paint Editor / load an existing livery
+        vp_controls = QHBoxLayout()
+        vp_controls.setSpacing(8)
 
         self.check_overlay = QCheckBox("Overlay Wireframe")
         self.check_overlay.setToolTip("Overlay semi-transparent wireframe guide lines over the generated livery texture")
@@ -261,11 +242,15 @@ class PreviewPanel(QGroupBox):
 
         layout.addLayout(history_bar)
 
-        # 6. Refinement Notes Input Box
+        # 6. Refine row: notes + Refine button together. Hidden until there is a version to refine.
+        self.refine_row = QWidget()
+        refine_lay = QHBoxLayout(self.refine_row)
+        refine_lay.setContentsMargins(0, 0, 0, 0)
+        refine_lay.setSpacing(6)
         self.notes_input = QTextEdit()
         self.notes_input.setPlaceholderText(
-            "Refinement Notes for AI: Describe specific adjustments (e.g. 'Make the center stripe wider, "
-            "shift sponsor logo to front door as drawn in red, change numbers to #42, make roof carbon black...')"
+            "What should the AI change? Draw on the livery above with the markup tools and/or describe it here "
+            "(e.g. 'make the centre stripe wider, move the sponsor to the door as drawn in red, numbers #42')"
         )
         self.notes_input.setFixedHeight(50)
         self.notes_input.setStyleSheet(
@@ -279,13 +264,15 @@ class PreviewPanel(QGroupBox):
                 font-size: 11px;
             }
             QTextEdit:focus {
-                border: 1px solid #0078d4;
+                border: 1px solid #7b1fa2;
             }
             """
         )
-        layout.addWidget(self.notes_input)
+        refine_lay.addWidget(self.notes_input, 1)
+        layout.addWidget(self.refine_row)
+        self.refine_row.hide()
 
-        # 7. Main Action Buttons Row: Generate, Refine
+        # 7. Main action row: Generate (primary) + Copy for Other AI (secondary)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
 
@@ -313,10 +300,11 @@ class PreviewPanel(QGroupBox):
             """
         )
         self.btn_generate.clicked.connect(self.generateRequested.emit)
-        btn_row.addWidget(self.btn_generate, 2)
+        btn_row.addWidget(self.btn_generate, 1)
 
         self.btn_prompt_pack = QPushButton("📋 Copy for Other AI")
         self.btn_prompt_pack.setFixedHeight(36)
+        self.btn_prompt_pack.setMinimumWidth(150)
         self.btn_prompt_pack.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_prompt_pack.setToolTip(
             "Don't generate here: save the prompt + template + reference images to a folder and copy them to the "
@@ -325,16 +313,18 @@ class PreviewPanel(QGroupBox):
         self.btn_prompt_pack.setStyleSheet(
             """
             QPushButton {
-                background-color: #37474f;
-                color: #ffffff;
-                font-size: 12px;
-                font-weight: bold;
-                border: 1px solid #0078d4;
+                background-color: #2b303c;
+                color: #d0d4dc;
+                font-size: 11px;
+                font-weight: 500;
+                border: 1px solid #3c404b;
                 border-radius: 5px;
                 padding: 5px 10px;
             }
             QPushButton:hover {
-                background-color: #455a64;
+                background-color: #3b4252;
+                color: #ffffff;
+                border-color: #0078d4;
             }
             QPushButton:disabled {
                 background: #252830;
@@ -344,10 +334,11 @@ class PreviewPanel(QGroupBox):
             """
         )
         self.btn_prompt_pack.clicked.connect(self.promptPackRequested.emit)
-        btn_row.addWidget(self.btn_prompt_pack, 2)
+        btn_row.addWidget(self.btn_prompt_pack, 0)
 
         self.btn_refine = QPushButton("🔄 Refine with AI")
-        self.btn_refine.setFixedHeight(36)
+        self.btn_refine.setFixedHeight(50)
+        self.btn_refine.setMinimumWidth(150)
         self.btn_refine.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refine.setToolTip("Send your drawings, notes, and current livery to AI for in-place modifications")
         self.btn_refine.setStyleSheet(
@@ -372,7 +363,7 @@ class PreviewPanel(QGroupBox):
         )
         self.btn_refine.setEnabled(False)
         self.btn_refine.clicked.connect(self._on_refine_clicked)
-        btn_row.addWidget(self.btn_refine, 2)
+        refine_lay.addWidget(self.btn_refine)
 
         layout.addLayout(btn_row)
 
@@ -523,6 +514,7 @@ class PreviewPanel(QGroupBox):
             self.btn_refine.setEnabled(False)
             self.btn_paint.setEnabled(False)
             self.lbl_commit_status.hide()
+            self.refine_row.hide()
             self.canvas.set_texture(None)
             self.preview_box.set_auto_texture(None)
             self.revisionChanged.emit()
@@ -538,6 +530,7 @@ class PreviewPanel(QGroupBox):
         self.btn_commit.setEnabled(True)
         self.btn_refine.setEnabled(True)
         self.btn_paint.setEnabled(True)
+        self.refine_row.show()
 
         # Update status badge
         self.lbl_commit_status.show()
@@ -611,16 +604,29 @@ class PreviewPanel(QGroupBox):
 
     def set_base_livery_hint(self, base_name: str) -> None:
         """Called when the Base Livery (Install & Export tab) changes: shows what the gloss level is applied on."""
+        from src.core.finish_maps import is_special_base
+
         base_name = (base_name or "").strip()
-        self.lbl_base_hint.setText(f"on '{base_name}' base paint" if base_name else "")
-        lowered = base_name.lower()
-        if any(k in lowered for k in ("matte", "chrome", "metal", "satin", "pearl")):
+        special = is_special_base(base_name)
+        self.combo_finish.setEnabled(not special)
+        if special:
+            self.lbl_base_hint.setText(f"not used: the whole car gets the '{base_name}' effect "
+                                       "(Sticker layers stay glossy)")
             self.lbl_base_hint.setStyleSheet("color: #e0a040; font-size: 10px;")
             self.lbl_base_hint.setToolTip(
-                f"'{base_name}' has its own special paint shader. Gloss scales how much of it shows:\n"
-                "keep Gloss for the full effect, lower values tone it down."
-            )
+                f"'{base_name}' is a matte / metallic base: its effect is placed with the texture's alpha channel\n"
+                "(black = full effect). The app writes full effect on all paint, and keeps layers set to Sticker\n"
+                "(and Chrome) out of it. In the Paint Editor you can also set single layers to Matte / Metallic.")
+        elif "chrome" in base_name.lower():
+            self.combo_finish.setEnabled(False)
+            self.lbl_base_hint.setText("kept at full gloss on the Chrome base - chrome areas come from Chrome layers")
+            self.lbl_base_hint.setStyleSheet("color: #e0a040; font-size: 10px;")
+            self.lbl_base_hint.setToolTip(
+                "On the Chrome base the texture's alpha must stay at full - lower values give a broken, noisy finish\n"
+                "in game, so this setting isn't used. Which areas are chrome comes from the Paint Editor: layers in\n"
+                "BASE PAINT set to Chrome. Everything else (and all stickers) installs as normal paint.")
         else:
+            self.lbl_base_hint.setText("how much shine the paint has in game")
             self.lbl_base_hint.setStyleSheet("color: #7d8594; font-size: 10px;")
             self.lbl_base_hint.setToolTip(self.combo_finish.toolTip())
 

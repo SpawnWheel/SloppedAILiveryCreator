@@ -34,7 +34,6 @@ from PySide6.QtWidgets import (
     QDockWidget,
     QDoubleSpinBox,
     QFileDialog,
-    QFontComboBox,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -64,7 +63,7 @@ from PySide6.QtWidgets import (
 
 from src.core.image_io import load_any_image
 from src.core.image_processor import ImageProcessor
-from src.ui.editor import icons
+from src.ui.editor import fonts, icons
 from src.ui.editor.canvas import RASTER_TOOLS, SELECT_TOOLS, EditorCanvas, Tool
 from src.ui.editor.document import EditorDocument
 from src.ui.editor.layers import (
@@ -78,19 +77,23 @@ from src.ui.editor.layers import (
     RasterLayer,
     TextLayer,
     _qimage_png_bytes,
+    clone_layer,
+    is_sticker,
     load_project,
     new_image,
     save_project,
     snapshot_layer,
 )
+from src.ui.editor import livery_tools
 from src.ui.editor.masks import apply_mask_to_image, feather, grow, rect_slices
 from src.ui.editor.theme import EDITOR_QSS, PASTEBOARD
-from src.ui.editor.widgets import CanvasHost, ColorSwatch, FloatingToolbox, MiniSwatch, SliderSpin
+from src.ui.editor.widgets import CanvasHost, ColorSwatch, FloatingToolbox, FontPicker, MiniSwatch, SliderSpin
 from src.ui.qt_image import numpy_rgba_to_qimage, pil_to_qimage, qimage_to_numpy_rgba, qimage_to_pil
 
 # (tool, icon, tooltip, shortcut, group)
 TOOLS = [
-    (Tool.MOVE, "move", "Move / Transform (V)\nDrag decals & text: corners scale (Shift = stretch), side dots "
+    (Tool.MOVE, "move", "Move / Transform (V)\nAlt+drag = drag a COPY (the original stays put).\n"
+                        "Drag decals & text: corners scale (Shift = stretch), side dots "
                         "stretch, blue dot rotates.\nOn a paint layer it moves the pixels - only the selected "
                         "ones, kept inside the selection, if something is selected.", "V", "select"),
     (Tool.PANEL, "panel", "Panel Select (W)\nClick a template panel to select it. Shift+click adds, Alt+click "
@@ -105,22 +108,29 @@ TOOLS = [
     (Tool.GRADIENT, "gradient", "Gradient (Shift+G)\nDrag to fade foreground → background (or → transparent) "
                                 "across the selection.", "Shift+G", "paint"),
     (Tool.FILL, "fill", "Paint Bucket (G)\nClick inside a template panel to paint that whole area.", "G", "paint"),
+    (Tool.CHROME, "chrome", "Chrome Fill (C)\nClick an area - e.g. a white part of an AI livery - and that whole "
+                            "area becomes chrome. Click more areas to add them; areas you don't click stay as they "
+                            "are.\nInstall on the car's Chrome base livery.", "C", "paint"),
     (Tool.LINE, "line", "Line (N)\nShift snaps to 15° angles.", "N", "shape"),
     (Tool.RECT, "rect", "Rectangle (U)\nShift = square.", "U", "shape"),
     (Tool.ELLIPSE, "ellipse", "Ellipse (O)\nShift = circle.", "O", "shape"),
     (Tool.POLYGON, "polygon", "Polygon (P)\nClick points; click the first point, double-click, right-click or Enter "
                               "to fill. Backspace removes a point, Esc cancels.", "P", "shape"),
+    (Tool.PEN, "pen", "Pen (Shift+P)\nClick for sharp corners, click-and-drag for smooth curves. Click the first "
+                      "point to close the shape, then Enter to paint it.\nDrag points / handles to adjust. "
+                      "Alt+drag a handle = sharp turn, Alt+click a point = corner ↔ curve. Shift snaps to 45°.\n"
+                      "Mode: Shape (fill), Stroke (curved line) or Selection.", "Shift+P", "shape"),
     (Tool.TEXT, "text", "Text (T)\nClick to place a number / name.", "T", "other"),
     (Tool.EYEDROPPER, "eyedropper", "Eyedropper (I)", "I", "other"),
     (Tool.PAN, "pan", "Hand / Pan (H)  -  or hold Space / middle mouse. Mouse wheel zooms.", "H", "other"),
 ]
 TOOL_NAMES = {Tool.MOVE: "Move", Tool.PANEL: "Panel Select", Tool.MARQUEE: "Marquee", Tool.LASSO: "Lasso",
-              Tool.BRUSH: "Brush", Tool.ERASER: "Eraser", Tool.GRADIENT: "Gradient", Tool.FILL: "Paint Bucket",
+              Tool.BRUSH: "Brush", Tool.ERASER: "Eraser", Tool.GRADIENT: "Gradient", Tool.FILL: "Paint Bucket", Tool.CHROME: "Chrome Fill",
               Tool.LINE: "Line", Tool.RECT: "Rectangle", Tool.ELLIPSE: "Ellipse", Tool.POLYGON: "Polygon",
-              Tool.TEXT: "Text", Tool.EYEDROPPER: "Eyedropper", Tool.PAN: "Hand"}
+              Tool.PEN: "Pen", Tool.TEXT: "Text", Tool.EYEDROPPER: "Eyedropper", Tool.PAN: "Hand"}
 
 TOOL_HINTS = {
-    Tool.MOVE: "Drag decals / text; handles scale & rotate; arrow keys nudge (Shift = 10 px). "
+    Tool.MOVE: "Drag decals / text · Alt+drag = drag a copy · handles scale & rotate · arrows nudge (Shift = 10 px). "
                "Clipped items stay inside their panels.",
     Tool.PANEL: "Click a panel to select it · Shift+click add · Alt+click remove · drag across several panels.",
     Tool.MARQUEE: "Drag to select · Shift = add · Alt = subtract · click empty = deselect.",
@@ -129,10 +139,14 @@ TOOL_HINTS = {
     Tool.ERASER: "Erases on the current paint layer (inside the selection, if any).",
     Tool.GRADIENT: "Drag across the selection. Shift snaps the angle.",
     Tool.FILL: "Click inside a panel. 'Template outlines' uses the guide's lines as walls.",
+    Tool.CHROME: "Click an area to make it chrome (e.g. each white part of an AI livery) · Ctrl+Z undoes a click · "
+                 "Plain silver, or the foreground colour tints it.",
     Tool.LINE: "Drag to draw · Shift snaps to 15°.",
     Tool.RECT: "Drag to draw · Shift = square.",
     Tool.ELLIPSE: "Drag to draw · Shift = circle.",
     Tool.POLYGON: "Click corners, then click the first point / double-click / Enter to paint it.",
+    Tool.PEN: "Click = corner · drag = curve · click first point = close · Enter = apply · Esc = discard · "
+              "Backspace = undo point · Alt+drag handle = sharp turn.",
     Tool.TEXT: "Click where the number / name should go (it's clipped to the selected panels, if any).",
     Tool.EYEDROPPER: "Click to pick the foreground colour from the picture.",
     Tool.PAN: "Drag to pan · wheel zooms · Ctrl+0 fits.",
@@ -141,7 +155,7 @@ TOOL_HINTS = {
 PRESET_COLORS = ["#FFFFFF", "#000000", "#1A1A1A", "#7F7F7F", "#C0C0C0", "#E10600", "#FF6A00", "#FFD200",
                  "#00A651", "#00B5E2", "#0047AB", "#6A0DAD", "#FF2D87", "#D4AF37"]
 
-WORKSPACE_VERSION = 3
+WORKSPACE_VERSION = 4  # 4: Guides dock added
 
 
 def _hsep() -> QFrame:
@@ -159,6 +173,7 @@ class PaintEditorWidget(QMainWindow):
     openLiveryRequested = Signal()      # empty-state button
     useCurrentVersionRequested = Signal()
     statusMessage = Signal(str)
+    finishesChanged = Signal()          # a layer's in-game finish changed (chrome / sticker / ...)
 
     def __init__(self, parent: Optional[QWidget] = None, embedded: bool = True):
         super().__init__(parent)
@@ -183,6 +198,8 @@ class PaintEditorWidget(QMainWindow):
         self._restored = False
 
         self.doc = EditorDocument(1024, 1024, self)
+        fonts.ensure_loaded()  # "install for me only" fonts + font folders added earlier
+        self._text_font = fonts.load_default()
 
         self._build_central()
         self._build_options_bar()
@@ -292,12 +309,14 @@ class PaintEditorWidget(QMainWindow):
         self.canvas.statusMessage.connect(self._flash)
         self.canvas.colorPicked.connect(lambda c: self._set_primary(c))
         self.canvas.textRequested.connect(self._on_text_requested)
+        self.canvas.chromeFilled.connect(self._on_chrome_filled)
         self.canvas.needPaintLayer.connect(self._auto_paint_layer)
         self.canvas.zoomChanged.connect(self._on_zoom_changed)
         self.canvas.cursorMoved.connect(lambda x, y: self.lbl_pos.setText(f"{x}, {y} px"))
         self.canvas.filesDropped.connect(self._on_files_dropped)
         self.canvas.hoverPanelChanged.connect(self._on_canvas_hover_panel)
         self.canvas.colorUsed.connect(self._add_recent)
+        self.canvas.penPathChanged.connect(self._on_pen_path_changed)
         self.canvas.contextMenuAt.connect(self._show_context_menu)
 
         self.toolbox = FloatingToolbox(TOOLS, self.host)
@@ -350,6 +369,11 @@ class PaintEditorWidget(QMainWindow):
         b3 = QPushButton("Open Layered Project (.ams2paint)…")
         b3.clicked.connect(lambda: self._open_project())
         v.addWidget(b3)
+        b4 = QPushButton("📖  Step-by-step guides (F1)")
+        b4.setToolTip("Walkthroughs: your first livery, a chrome livery, sponsor logos & numbers, metallic / matte")
+        b4.setStyleSheet("QPushButton { color: #82b1ff; }")
+        b4.clicked.connect(lambda: self._show_guides())
+        v.addWidget(b4)
         return card
 
     def set_current_version_available(self, label: Optional[str]) -> None:
@@ -481,6 +505,36 @@ class PaintEditorWidget(QMainWindow):
         group("fill", "Fill uses", self.cmb_fill_sample, "Tolerance", self.sp_tol, "Grow", self.sp_grow,
               self.chk_contig)
 
+        # chrome fill
+        self.cmb_chrome_area = QComboBox()
+        self.cmb_chrome_area.addItem("Same colour (as you see it)", "colour")
+        self.cmb_chrome_area.addItem("Whole template panel", "panel")
+        self.cmb_chrome_area.setToolTip("Same colour: the connected area of the colour you click, e.g. one white "
+                                        "part of an AI livery.\nWhole template panel: the full UV panel, whatever "
+                                        "is painted on it.")
+        self.cmb_chrome_area.currentIndexChanged.connect(self._on_chrome_area_changed)
+        self.sp_chrome_tol = QSpinBox()
+        self.sp_chrome_tol.setRange(0, 255)
+        self.sp_chrome_tol.setValue(40)
+        self.sp_chrome_tol.setToolTip("How different a colour can be and still become chrome (raise it if the edge "
+                                      "of a white area stays white)")
+        self.sp_chrome_tol.valueChanged.connect(lambda v: setattr(self.canvas, "chrome_tolerance", v))
+        self.lbl_chrome_tol = QLabel("Tolerance")
+        self.cmb_chrome_tint = QComboBox()
+        self.cmb_chrome_tint.addItem("Plain silver chrome", "silver")
+        self.cmb_chrome_tint.addItem("Tinted: foreground colour", "foreground")
+        self.cmb_chrome_tint.setToolTip("The chrome layer's colour tints the chrome in game: silver = mirror chrome, "
+                                        "red / gold / purple = tinted chrome, dark grey = black chrome.")
+        self.cmb_chrome_tint.currentIndexChanged.connect(
+            lambda _: setattr(self.canvas, "chrome_tint_mode", self.cmb_chrome_tint.currentData()))
+        self.chk_chrome_areas = QCheckBox("Show chrome areas")
+        self.chk_chrome_areas.setChecked(True)
+        self.chk_chrome_areas.setToolTip("Blue stripes over everything that will be chrome in game (only on screen - "
+                                         "not part of the livery). View > Show Chrome Areas.")
+        self.chk_chrome_areas.toggled.connect(self._on_chrome_areas_toggled)
+        group("chrome", "Area", self.cmb_chrome_area, self.lbl_chrome_tol, self.sp_chrome_tol,
+              "Chrome", self.cmb_chrome_tint, self.chk_chrome_areas)
+
         self.cmb_grad_type = QComboBox()
         self.cmb_grad_type.addItem("Linear", "linear")
         self.cmb_grad_type.addItem("Radial", "radial")
@@ -492,6 +546,33 @@ class PaintEditorWidget(QMainWindow):
         self.cmb_grad_to.currentIndexChanged.connect(
             lambda _: setattr(self.canvas, "gradient_to", self.cmb_grad_to.currentData()))
         group("gradient", self.cmb_grad_type, self.cmb_grad_to)
+
+        # pen
+        self.cmb_pen_mode = QComboBox()
+        self.cmb_pen_mode.addItem("Shape", "shape")
+        self.cmb_pen_mode.addItem("Stroke", "stroke")
+        self.cmb_pen_mode.addItem("Selection", "select")
+        self.cmb_pen_mode.setToolTip("Shape: fills the path (Fill / Outline below).\n"
+                                     "Stroke: paints along the path as a line (Size = thickness).\n"
+                                     "Selection: turns the path into a selection - then paint, fill or place "
+                                     "decals inside the curve.")
+        self.cmb_pen_mode.currentIndexChanged.connect(self._on_pen_mode)
+        self.btn_pen_apply = QPushButton("Apply")
+        self.btn_pen_apply.setToolTip("Paint the path / make the selection (Enter, double-click or right-click)")
+        self.btn_pen_apply.clicked.connect(lambda: self.canvas.finish_pen())
+        self.btn_pen_cancel = QPushButton("Discard")
+        self.btn_pen_cancel.setToolTip("Throw the path away (Esc)")
+        self.btn_pen_cancel.clicked.connect(lambda: self.canvas.cancel_pen())
+        for b in (self.btn_pen_apply, self.btn_pen_cancel):
+            b.setEnabled(False)
+        group("pen", "Mode", self.cmb_pen_mode, self.btn_pen_apply, self.btn_pen_cancel)
+
+        # text tool: the font new text gets (and the selected text layer's, if one is selected)
+        self.text_font_bar = FontPicker(family_width=190)
+        self.text_font_bar.set_font(self._text_font["family"], self._text_font["style"], True, False)
+        self.text_font_bar.changed.connect(self._on_toolbar_font)
+        self.text_font_bar.message.connect(self._flash)
+        group("textfont", "Font", self.text_font_bar)
 
         self.lbl_hint = QLabel("")
         self.lbl_hint.setStyleSheet("color: #8c9099;")
@@ -558,6 +639,9 @@ class PaintEditorWidget(QMainWindow):
         self.dock_panels = self._dock("Panels", "dock_panels", self._build_panels_panel())
         self.dock_props = self._dock("Properties", "dock_props", self._build_props_panel(), scroll=True)
         self.dock_layers = self._dock("Layers", "dock_layers", self._build_layers_panel())
+        self.guide_panel = livery_tools.GuidePanel()
+        self.guide_panel.actionRequested.connect(self._guide_action)
+        self.dock_guides = self._dock("Guides", "dock_guides", self.guide_panel)
 
         right = Qt.DockWidgetArea.RightDockWidgetArea
         # Columns now; the tabbing happens on first show (_arrange_docks): Qt 6 leaves orphan tab bars over the
@@ -567,8 +651,10 @@ class PaintEditorWidget(QMainWindow):
         self.addDockWidget(right, self.dock_layers)
         self.addDockWidget(right, self.dock_guide)
         self.addDockWidget(right, self.dock_props)
+        self.addDockWidget(right, self.dock_guides)
         self.dock_guide.hide()
         self.dock_props.hide()
+        self.dock_guides.hide()
         for d in self._all_docks():
             d.setMinimumWidth(300)
             d.dockLocationChanged.connect(self._schedule_tabbar_sweep)
@@ -577,14 +663,16 @@ class PaintEditorWidget(QMainWindow):
         self._docks_arranged = False
 
     def _all_docks(self) -> List[QDockWidget]:
-        return [self.dock_color, self.dock_guide, self.dock_panels, self.dock_props, self.dock_layers]
+        return [self.dock_color, self.dock_guide, self.dock_panels, self.dock_props, self.dock_guides,
+                self.dock_layers]
 
     def _arrange_docks(self) -> None:
-        """Default workspace: Colour|Template tabs, Panels|Properties tabs, Layers."""
+        """Default workspace: Colour|Template tabs, Panels|Properties|Guides tabs, Layers."""
         for d in self._all_docks():
             d.setFloating(False)
         self.tabifyDockWidget(self.dock_color, self.dock_guide)
         self.tabifyDockWidget(self.dock_panels, self.dock_props)
+        self.tabifyDockWidget(self.dock_props, self.dock_guides)
         for d in self._all_docks():
             d.show()
         self.dock_color.raise_()
@@ -599,7 +687,10 @@ class PaintEditorWidget(QMainWindow):
         """Hide orphan dock tab bars that Qt leaves floating over the central area."""
         from PySide6.QtWidgets import QTabBar
 
-        central = self.centralWidget().geometry() if self.centralWidget() else QRect()
+        try:
+            central = self.centralWidget().geometry() if self.centralWidget() else QRect()
+        except RuntimeError:  # the editor was closed / deleted before this queued call ran
+            return
         for tb in self.findChildren(QTabBar):
             if tb.parentWidget() is self and tb.isVisible() and central.contains(tb.geometry().center()):
                 tb.hide()
@@ -829,12 +920,14 @@ class PaintEditorWidget(QMainWindow):
 
         self.list_layers = QListWidget()
         self.list_layers.setIconSize(QSize(44, 44))
-        self.list_layers.setMinimumHeight(170)
+        self.list_layers.setMinimumHeight(240)  # two sections (stickers / base paint) need the room
         self.list_layers.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
         self.list_layers.setDefaultDropAction(Qt.DropAction.MoveAction)
         self.list_layers.currentRowChanged.connect(self._on_layer_row_changed)
         self.list_layers.itemChanged.connect(self._on_layer_item_changed)
         self.list_layers.model().rowsMoved.connect(self._on_layer_rows_moved)
+        self.list_layers.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.list_layers.customContextMenuRequested.connect(self._layers_context_menu)
         v.addWidget(self.list_layers, 1)
 
         bar = QHBoxLayout()
@@ -847,8 +940,8 @@ class PaintEditorWidget(QMainWindow):
              self._clip_layer_to_selection),
             ("duplicate", "Duplicate layer / layer via copy (Ctrl+J)", self._layer_via_copy),
             ("merge", "Merge down (Ctrl+E)", lambda: self.doc.merge_down(self.doc.active_index)),
-            ("up", "Move layer up (Ctrl+])", lambda: self.doc.move_layer(self.doc.active_index, +1)),
-            ("down", "Move layer down (Ctrl+[)", lambda: self.doc.move_layer(self.doc.active_index, -1)),
+            ("up", "Move layer up (Ctrl+])", lambda: self._move_layer(+1)),
+            ("down", "Move layer down (Ctrl+[)", lambda: self._move_layer(-1)),
             ("trash", "Delete layer", lambda: self.doc.remove_layer(self.doc.active_index)),
         ]:
             b = QToolButton()
@@ -898,6 +991,32 @@ class PaintEditorWidget(QMainWindow):
         cr.addWidget(self.btn_unclip)
         cl.addLayout(cr)
         outer.addWidget(clip_box)
+
+        # in-game finish (all layer kinds): chrome / sticker / matte / metallic areas -> SPEC + FRESNEL + alpha
+        fin_box = QFrame()
+        fl = QVBoxLayout(fin_box)
+        fl.setContentsMargins(0, 6, 0, 0)
+        fl.setSpacing(4)
+        lab = QLabel("FINISH IN GAME")
+        lab.setProperty("section", True)
+        fl.addWidget(lab)
+        self.combo_finish = QComboBox()
+        from src.core.finish_maps import FINISH_HELP, FINISH_NAMES
+        for name in FINISH_NAMES:
+            self.combo_finish.addItem(name)
+            self.combo_finish.setItemData(self.combo_finish.count() - 1, FINISH_HELP[name], Qt.ItemDataRole.ToolTipRole)
+        self.combo_finish.setToolTip(
+            "How this layer looks in AMS2. Higher layers win where they cover lower ones.\n"
+            "Chrome: paint the chrome areas on their own layer and set it to Chrome (the colour tints the chrome).\n"
+            "Sticker: logos / numbers stay normal glossy vinyl on top of chrome, matte or metallic.")
+        self.combo_finish.currentTextChanged.connect(self._on_finish_combo)
+        fl.addWidget(self.combo_finish)
+        self.lbl_finish_help = QLabel("")
+        self.lbl_finish_help.setWordWrap(True)
+        self.lbl_finish_help.setStyleSheet("color: #9aa0aa; font-size: 10px;")
+        fl.addWidget(self.lbl_finish_help)
+        outer.addWidget(fin_box)
+        self.fin_box = fin_box
 
         self.item_box = QWidget()
         f = QFormLayout(self.item_box)
@@ -1006,22 +1125,18 @@ class PaintEditorWidget(QMainWindow):
         self._text_timer.timeout.connect(lambda: self._apply_text_prop("text", self.ed_text.toPlainText()))
         self.ed_text.textChanged.connect(self._text_timer.start)
         tf.addRow("Text", self.ed_text)
-        self.cmb_font = QFontComboBox()
-        self.cmb_font.currentFontChanged.connect(lambda f_: self._apply_text_prop("font_family", f_.family()))
-        tf.addRow("Font", self.cmb_font)
+        self.font_picker = FontPicker()
+        self.font_picker.changed.connect(self._on_props_font)
+        self.font_picker.message.connect(self._flash)
+        tf.addRow("Font", self.font_picker)
         fs = QHBoxLayout()
         self.sp_font = QSpinBox()
         self.sp_font.setRange(6, 3000)
         self.sp_font.setSuffix(" px")
         self.sp_font.setKeyboardTracking(False)
         self.sp_font.valueChanged.connect(lambda v: self._apply_text_prop("font_size", v))
-        self.chk_bold = QCheckBox("Bold")
-        self.chk_bold.toggled.connect(lambda v: self._apply_text_prop("bold", v))
-        self.chk_italic = QCheckBox("Italic")
-        self.chk_italic.toggled.connect(lambda v: self._apply_text_prop("italic", v))
         fs.addWidget(self.sp_font)
-        fs.addWidget(self.chk_bold)
-        fs.addWidget(self.chk_italic)
+        fs.addStretch()
         tf.addRow("Size", fs)
         cl2 = QHBoxLayout()
         self.sw_text = ColorSwatch(QColor("white"), 20)
@@ -1157,10 +1272,16 @@ class PaintEditorWidget(QMainWindow):
         m_layer.addAction(A("release_clip", "Release Clip", self._release_clip))
         m_layer.addAction(A("rasterize", "Rasterize Layer", lambda: self.doc.rasterize_layer(self.doc.active_index)))
         m_layer.addSeparator()
-        m_layer.addAction(A("layer_up", "Bring Forward", lambda: self.doc.move_layer(self.doc.active_index, +1),
+        m_layer.addAction(A("layer_up", "Bring Forward", lambda: self._move_layer(+1),
                             "Ctrl+]"))
-        m_layer.addAction(A("layer_down", "Send Backward", lambda: self.doc.move_layer(self.doc.active_index, -1),
+        m_layer.addAction(A("layer_down", "Send Backward", lambda: self._move_layer(-1),
                             "Ctrl+["))
+        m_layer.addAction(A("to_stickers", "Move to Stickers && Decals (on top)",
+                            lambda: self._set_active_group(True),
+                            tip="Glossy vinyl on top of the paint - never chrome / matte / metallic"))
+        m_layer.addAction(A("to_base", "Move to Base Paint", lambda: self._set_active_group(False),
+                            tip="Part of the car's paint - takes the base finish (Paint / Chrome / Matte / Metallic)"))
+        m_layer.addSeparator()
         m_layer.addAction(A("merge_down", "Merge Down", lambda: self.doc.merge_down(self.doc.active_index), "Ctrl+E"))
         m_layer.addAction(A("delete_layer", "Delete Layer", lambda: self.doc.remove_layer(self.doc.active_index),
                             icon_name="trash"))
@@ -1182,18 +1303,50 @@ class PaintEditorWidget(QMainWindow):
         self.act_panel_labels = A("show_labels", "Show Panel Numbers", lambda v: self.chk_panel_labels.setChecked(v),
                                   checkable=True)
         m_view.addAction(self.act_panel_labels)
+        self.act_chrome_areas = A("show_chrome", "Show Chrome Areas",
+                                  lambda v: self.chk_chrome_areas.setChecked(v), "Ctrl+Shift+H",
+                                  checkable=True, checked=True)
+        m_view.addAction(self.act_chrome_areas)
+
+        m_liv = QMenu("Li&very", self)
+        m_liv.setToolTipsVisible(True)
+        m_liv.addAction(A("pattern", "Pattern && Stripes…", self._pattern_dialog, "Ctrl+Shift+F",
+                          tip="Racing stripes, carbon fibre, chequers, hexagons, dots - filled into the selection "
+                              "on a new layer"))
+        m_liv.addSeparator()
+        m_liv.addAction(A("remove_bg", "Remove Logo Background…", self._remove_logo_background,
+                          tip="Make a logo's background colour (usually white) transparent"))
+        m_liv.addAction(A("recolour", "Recolour Layer to Foreground", self._recolour_layer,
+                          tip="Turn the layer into one flat colour (the foreground colour), keeping its shape"))
+        m_liv.addAction(A("outline", "Add Outline…", self._add_outline,
+                          tip="Stroke around a logo / layer in the foreground colour"))
+        m_liv.addAction(A("mirror_dup", "Duplicate Mirrored (other side)", self._duplicate_mirrored, "Ctrl+Shift+M",
+                          tip="Flipped copy of the layer for the other side of the car"))
+        m_liv.addAction(A("colour_chrome", "Make Colour Chrome…", self._make_colour_chrome,
+                          tip="Split the layer: one colour (e.g. white) becomes a chrome layer underneath, the rest a "
+                              "sticker on top - for AI liveries painted with white where the chrome goes"))
+        m_liv.addSeparator()
+        m_fin = m_liv.addMenu("Layer Finish in Game")
+        from src.core.finish_maps import FINISH_HELP, FINISH_NAMES
+        for name in FINISH_NAMES:
+            m_fin.addAction(A(f"finish_{name.lower()}", name, lambda n=name: self.combo_finish.setCurrentText(n),
+                              tip=FINISH_HELP[name]))
+        m_liv.addSeparator()
+        m_liv.addAction(A("guides", "Step-by-Step Guides", self._show_guides, "F1",
+                          tip="Walkthroughs: first livery, chrome, logos & numbers, metallic / matte"))
 
         m_win = QMenu("&Window", self)
         self.act_toolbox = A("toolbox", "Tools", self._toggle_toolbox, checkable=True, checked=True)
         m_win.addAction(self.act_toolbox)
-        for d in (self.dock_color, self.dock_guide, self.dock_panels, self.dock_props, self.dock_layers):
+        for d in (self.dock_color, self.dock_guide, self.dock_panels, self.dock_props, self.dock_guides,
+                  self.dock_layers):
             ta = d.toggleViewAction()
             ta.setText(d.windowTitle())
             m_win.addAction(ta)
         m_win.addSeparator()
         m_win.addAction(A("reset_ws", "Reset Workspace", self._reset_workspace))
 
-        self._menus = [m_doc, m_edit, m_sel, m_layer, m_view, m_win]
+        self._menus = [m_doc, m_edit, m_sel, m_layer, m_liv, m_view, m_win]
         if not self.embedded:
             mb = QMenuBar(self)
             for m in self._menus:
@@ -1254,14 +1407,24 @@ class PaintEditorWidget(QMainWindow):
             Tool.MOVE: ["hint"], Tool.PANEL: ["selop", "panel"], Tool.MARQUEE: ["selop", "marquee"],
             Tool.LASSO: ["selop", "hint"], Tool.BRUSH: ["size", "hardness", "opacity"],
             Tool.ERASER: ["size", "hardness", "opacity"], Tool.GRADIENT: ["gradient", "opacity"],
-            Tool.FILL: ["fill", "opacity"], Tool.LINE: ["size", "opacity"],
+            Tool.FILL: ["fill", "opacity"], Tool.CHROME: ["chrome"], Tool.LINE: ["size", "opacity"],
             Tool.RECT: ["size", "shape", "opacity"], Tool.ELLIPSE: ["size", "shape", "opacity"],
-            Tool.POLYGON: ["size", "shape", "opacity"], Tool.TEXT: ["hint"], Tool.EYEDROPPER: ["hint"],
+            Tool.POLYGON: ["size", "shape", "opacity"],
+            Tool.PEN: (["pen", "selop"] if self.canvas.pen_mode == "select" else
+                       ["pen", "size", "opacity"] if self.canvas.pen_mode == "stroke" else
+                       ["pen", "size", "shape", "opacity"]),
+            Tool.TEXT: ["textfont", "hint"], Tool.EYEDROPPER: ["hint"],
             Tool.PAN: ["hint"],
         }.get(tool, ["hint"])
         for name, act in self._opt_groups.items():
             act.setVisible(name in vis)
         self.lbl_hint.setText(TOOL_HINTS.get(tool, ""))
+        if tool == Tool.TEXT:
+            layer = self.doc.active
+            if isinstance(layer, TextLayer):
+                self.text_font_bar.set_font(layer.font_family, layer.font_style, layer.bold, layer.italic)
+            else:
+                self.text_font_bar.set_font(self._text_font["family"], self._text_font.get("style", ""), True)
         self._on_panel_by_changed()
         if tool in TOOL_HINTS:
             self.lbl_status.setText(TOOL_HINTS[tool])
@@ -1361,6 +1524,11 @@ class PaintEditorWidget(QMainWindow):
     def _toggle_veil(self, v: bool) -> None:
         self.canvas.show_selection_veil = v
         self.canvas.update()
+
+    def _on_chrome_areas_toggled(self, v: bool) -> None:
+        self.canvas.set_show_chrome_areas(v)
+        if hasattr(self, "act_chrome_areas") and self.act_chrome_areas.isChecked() != v:
+            self.act_chrome_areas.setChecked(v)
 
     def _on_panel_labels_toggled(self, v: bool) -> None:
         self.canvas.show_panel_labels = v
@@ -1588,6 +1756,17 @@ class PaintEditorWidget(QMainWindow):
             p.drawImage((s - thumb.width()) // 2, (s - thumb.height()) // 2, thumb)
             p.setPen(QColor(20, 20, 22))
             p.drawRect(0, 0, s - 1, s - 1)
+            tag = {"Chrome": ("CHR", QColor(205, 212, 222), QColor(20, 20, 22)),
+                   "Matte": ("MAT", QColor(60, 60, 64), QColor(235, 235, 235)),
+                   "Metallic": ("MET", QColor(64, 120, 92), QColor(240, 255, 245))}.get(layer.finish)
+            if tag is not None:
+                f = p.font()
+                f.setPixelSize(9)
+                f.setBold(True)
+                p.setFont(f)
+                p.fillRect(1, 1, 24, 12, tag[1])
+                p.setPen(tag[2])
+                p.drawText(QRect(1, 1, 24, 12), Qt.AlignmentFlag.AlignCenter, tag[0])
             badge_x = s - 15
             if layer.clip is not None:
                 p.drawPixmap(badge_x, s - 15, icons.icon("clip", 13).pixmap(13, 13))
@@ -1599,12 +1778,58 @@ class PaintEditorWidget(QMainWindow):
         except Exception:
             return QIcon()
 
+    _ROLE_KIND = Qt.ItemDataRole.UserRole + 1   # "header_sticker" / "header_base" / "hint" rows (no layer)
+
+    def _section_row(self, kind: str, text: str, tip: str) -> QListWidgetItem:
+        item = QListWidgetItem(text)
+        item.setData(self._ROLE_KIND, kind)
+        item.setFlags(Qt.ItemFlag.ItemIsEnabled)          # not selectable / draggable
+        item.setToolTip(tip)
+        if kind == "hint":
+            item.setForeground(QColor(120, 124, 132))
+            f = item.font()
+            f.setItalic(True)
+            item.setFont(f)
+        else:
+            f = item.font()
+            f.setBold(True)
+            f.setPointSizeF(max(7.0, f.pointSizeF() - 0.5))
+            item.setFont(f)
+            item.setForeground(QColor(255, 196, 0) if kind == "header_sticker" else QColor(130, 177, 255))
+            item.setBackground(QColor(30, 32, 36))
+        return item
+
+    def _row_of(self, index: int) -> int:
+        for r in range(self.list_layers.count()):
+            if self.list_layers.item(r).data(Qt.ItemDataRole.UserRole) == index:
+                return r
+        return -1
+
     def _refresh_layers(self) -> None:
         self._updating_ui = True
         self.list_layers.blockSignals(True)
         self.list_layers.clear()
         kinds = {"raster": "Paint layer", "image": "Image / decal", "text": "Text"}
-        for i in range(len(self.doc.layers) - 1, -1, -1):
+        stickers = [i for i in range(len(self.doc.layers) - 1, -1, -1) if is_sticker(self.doc.layers[i])]
+        bases = [i for i in range(len(self.doc.layers) - 1, -1, -1) if not is_sticker(self.doc.layers[i])]
+        self.list_layers.addItem(self._section_row(
+            "header_sticker", "STICKERS & DECALS  ·  glossy vinyl on top",
+            "Logos, numbers and decals. In game they're normal glossy stickers - never chrome, matte or metallic,\n"
+            "whatever the paint underneath is. Drag a layer below the BASE PAINT line to make it part of the paint."))
+        if not stickers:
+            self.list_layers.addItem(self._section_row(
+                "hint", "  Placed logos & text land here", "Paint > Place Image, Text (T), or drag a layer up here"))
+        rows = stickers + [None] + bases
+        for i in rows:
+            if i is None:
+                self.list_layers.addItem(self._section_row(
+                    "header_base", "BASE PAINT  ·  the car's paint",
+                    "The car's paint. Each layer here takes a finish: Paint (normal gloss), Chrome, Matte or Metallic\n"
+                    "(right-click a layer, or Properties > Finish in game). Tags on the thumbnails show which.\n"
+                    "Drag a layer above the line to turn it into a sticker."))
+                if not bases:
+                    self.list_layers.addItem(self._section_row("hint", "  (no paint layers)", ""))
+                continue
             layer = self.doc.layers[i]
             item = QListWidgetItem(self._layer_icon(layer), layer.name)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEditable
@@ -1612,24 +1837,26 @@ class PaintEditorWidget(QMainWindow):
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
             item.setCheckState(Qt.CheckState.Checked if layer.visible else Qt.CheckState.Unchecked)
             item.setData(Qt.ItemDataRole.UserRole, i)
-            tip = [kinds.get(layer.kind, layer.kind)]
+            tip = [kinds.get(layer.kind, layer.kind),
+                   "Sticker (glossy vinyl on top)" if is_sticker(layer) else f"Base paint - finish: {layer.finish}"]
             if layer.clip is not None:
                 tip.append(f"Clipped to {layer.clip.label or 'a selection'}")
             if layer.locked:
                 tip.append("Locked")
-            tip.append("Tick = visible · double-click to rename · drag to reorder")
+            tip.append("Tick = visible · double-click to rename · drag to reorder (across the line = "
+                       "sticker ↔ paint) · right-click for options")
             item.setToolTip("\n".join(tip))
             if not layer.visible:
                 item.setForeground(QColor(120, 124, 132))
             self.list_layers.addItem(item)
-        self.list_layers.setCurrentRow(len(self.doc.layers) - 1 - self.doc.active_index)
+        self.list_layers.setCurrentRow(self._row_of(self.doc.active_index))
         self.list_layers.blockSignals(False)
         self._updating_ui = False
         self._sync_layer_controls()
 
     def _refresh_active_thumb(self) -> None:
-        row = len(self.doc.layers) - 1 - self.doc.active_index
-        it = self.list_layers.item(row)
+        row = self._row_of(self.doc.active_index)
+        it = self.list_layers.item(row) if row >= 0 else None
         layer = self.doc.active
         if it is not None and layer is not None:
             self.list_layers.blockSignals(True)
@@ -1639,16 +1866,105 @@ class PaintEditorWidget(QMainWindow):
     def _on_layer_row_changed(self, row: int) -> None:
         if self._updating_ui or row < 0:
             return
-        idx = len(self.doc.layers) - 1 - row
+        item = self.list_layers.item(row)
+        idx = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if idx is None:   # a section header / hint row
+            self.list_layers.blockSignals(True)
+            self.list_layers.setCurrentRow(self._row_of(self.doc.active_index))
+            self.list_layers.blockSignals(False)
+            return
         self.doc.set_active(idx)
 
     def _on_layer_rows_moved(self, _parent, start, _end, _dest, row) -> None:
         if self._updating_ui:
             return
-        n = len(self.doc.layers)
-        dst_row = row if row < start else row - 1
-        src_idx, dst_idx = n - 1 - start, n - 1 - dst_row
-        QTimer.singleShot(0, lambda: self.doc.reorder_layer(src_idx, dst_idx))
+        # read the new top-to-bottom order; everything above the BASE PAINT header is a sticker
+        moved_row = row if row < start else row - 1
+        moved_item = self.list_layers.item(moved_row)
+        moved_idx = moved_item.data(Qt.ItemDataRole.UserRole) if moved_item is not None else None
+        section_sticker = True
+        seq = []
+        for r in range(self.list_layers.count()):
+            it = self.list_layers.item(r)
+            if it.data(self._ROLE_KIND) == "header_base":
+                section_sticker = False
+                continue
+            idx = it.data(Qt.ItemDataRole.UserRole)
+            if idx is not None:
+                seq.append((self.doc.layers[idx], section_sticker))
+        order = [layer for layer, _st in reversed(seq)]
+        finishes = {}
+        for k, (layer, st) in enumerate(seq):
+            if st != is_sticker(layer):
+                if st:
+                    finishes[layer.uid] = "Sticker"
+                else:   # joins the paint it was dropped onto (e.g. a logo dropped onto a chrome base turns chrome)
+                    below = next((l.finish for l, s2 in seq[k + 1:] if not s2 and not is_sticker(l)), "Paint")
+                    finishes[layer.uid] = below
+        moved = self.doc.layers[moved_idx] if moved_idx is not None else None
+
+        def apply():
+            if order == self.doc.layers and not finishes:
+                self._refresh_layers()
+                return
+            label = "Reorder layers"
+            if moved is not None and moved.uid in finishes:
+                label = "Move to stickers" if finishes[moved.uid] == "Sticker" else "Move to base paint"
+            self.doc.rearrange(order, finishes, moved, label)
+            if moved is not None and moved.uid in finishes:
+                self._flash(f"'{moved.name}' is now " + ("a sticker: glossy vinyl on top of the paint."
+                            if finishes[moved.uid] == "Sticker" else "base paint: it takes the paint's finish "
+                            "(Paint / Chrome / Matte / Metallic)."))
+            self.finishesChanged.emit()
+
+        QTimer.singleShot(0, apply)
+
+    def _move_layer(self, delta: int) -> None:
+        if not self.doc.move_layer(self.doc.active_index, delta):
+            layer = self.doc.active
+            if layer is not None and 0 <= self.doc.active_index + delta < len(self.doc.layers):
+                self._flash("That's the line between Stickers and Base Paint - right-click the layer > Move to "
+                            + ("Base Paint" if is_sticker(layer) else "Stickers") + " to switch it.")
+
+    def _set_active_group(self, sticker: bool) -> None:
+        layer = self.doc.active
+        if layer is None:
+            return
+        if is_sticker(layer) == sticker:
+            self._flash(f"'{layer.name}' is already {'a sticker' if sticker else 'base paint'}.")
+            return
+        if sticker:
+            finish = "Sticker"
+        else:   # joins the top of the paint, taking that paint's finish (a logo on a chrome base becomes chrome)
+            top_base = next((l for l in reversed(self.doc.layers) if not is_sticker(l)), None)
+            finish = top_base.finish if top_base is not None else "Paint"
+        self.doc.set_layer_finish(layer, finish)
+        self._flash(f"'{layer.name}' moved to " + ("Stickers & Decals: glossy vinyl on top."
+                    if sticker else f"Base Paint as {finish} (change it with right-click > Paint finish)."))
+        self.finishesChanged.emit()
+
+    def _layers_context_menu(self, pos) -> None:
+        item = self.list_layers.itemAt(pos)
+        idx = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if idx is None:
+            return
+        self.doc.set_active(idx)
+        layer = self.doc.layers[idx]
+        m = QMenu(self)
+        if is_sticker(layer):
+            m.addAction("Move to Base Paint  (part of the paint)", lambda: self._set_active_group(False))
+        else:
+            m.addAction("Move to Stickers && Decals  (glossy on top)", lambda: self._set_active_group(True))
+            fm = m.addMenu("Paint finish")
+            for name in ("Paint", "Chrome", "Matte", "Metallic"):
+                a = fm.addAction(name, lambda n=name: self.combo_finish.setCurrentText(n))
+                a.setCheckable(True)
+                a.setChecked(layer.finish == name)
+        m.addSeparator()
+        m.addAction(self._actions["via_copy"])
+        m.addAction(self._actions["merge_down"])
+        m.addAction(self._actions["delete_layer"])
+        m.exec(self.list_layers.viewport().mapToGlobal(pos))
 
     def _on_layer_item_changed(self, item: QListWidgetItem) -> None:
         if self._updating_ui:
@@ -1667,7 +1983,7 @@ class PaintEditorWidget(QMainWindow):
         if not self._updating_ui:
             self._updating_ui = True
             self.list_layers.blockSignals(True)
-            self.list_layers.setCurrentRow(len(self.doc.layers) - 1 - self.doc.active_index)
+            self.list_layers.setCurrentRow(self._row_of(self.doc.active_index))
             self.list_layers.blockSignals(False)
             self._updating_ui = False
         self._sync_layer_controls()
@@ -1741,6 +2057,265 @@ class PaintEditorWidget(QMainWindow):
         self.doc.set_layer_clip(layer, clip, "Clip to selection")
         self._flash(f"'{layer.name}' now only shows inside {clip.label}.")
 
+    def _on_finish_combo(self, name: str) -> None:
+        layer = self.doc.active
+        if layer is None or layer.finish == name:
+            return
+        self.doc.set_layer_finish(layer, name)
+        if name == "Chrome":
+            self._flash("Chrome layer: whatever you paint on it is chrome in game - white / light grey = plain "
+                        "chrome, a colour tints it. Logos above it stay normal if they are set to Sticker.")
+        self._refresh_properties()
+        self.finishesChanged.emit()
+
+    # ================================================================== livery tools
+    def _show_guides(self, title: Optional[str] = None) -> None:
+        self.dock_guides.show()
+        self.dock_guides.raise_()
+        if title:
+            self.guide_panel.show_guide(title)
+
+    def _guide_action(self, key: str) -> None:
+        if key.startswith("tool:"):
+            tool = {"fill": Tool.FILL, "panel": Tool.PANEL, "text": Tool.TEXT, "brush": Tool.BRUSH,
+                    "pen": Tool.PEN, "chrome": Tool.CHROME}.get(key[5:])
+            if tool is not None:
+                if not self._has_content:
+                    self._flash("Start a canvas first (step 2).")
+                    return
+                self._set_tool(tool)
+                self._flash(TOOL_HINTS.get(tool, TOOL_NAMES[tool]))
+            return
+        if key == "chrome_base":
+            if not self.doc.layers:
+                self._flash("Start a canvas first.")
+                return
+            self.doc.set_active(0)
+            self.dock_props.show()
+            self.dock_props.raise_()
+            self._refresh_properties()
+            self.combo_finish.setCurrentText("Chrome")
+            return
+        if key == "props":
+            self.dock_props.show()
+            self.dock_props.raise_()
+            return
+        actions = {
+            "load_template": self._load_guide,
+            "new_canvas": self._new_canvas_dialog,
+            "pattern": self._pattern_dialog,
+            "place": self._import_decal,
+            "remove_bg": self._remove_logo_background,
+            "recolour": self._recolour_layer,
+            "outline": self._add_outline,
+            "mirror": self._duplicate_mirrored,
+            "new_layer": self._new_paint_layer,
+            "apply": self._apply,
+            "colour_chrome": self._make_colour_chrome,
+        }
+        fn = actions.get(key)
+        if fn is not None:
+            if key not in ("load_template", "new_canvas") and not self._has_content:
+                self._flash("Start a canvas first (New Blank Canvas, or open a livery).")
+                return
+            fn()
+
+    def _replace_layer_image(self, layer: Layer, img: QImage, label: str, extra_before: Optional[Dict] = None,
+                             extra_after: Optional[Dict] = None) -> None:
+        """Swap a raster / decal layer's pixels (optionally with transform props) as one undo step."""
+        old = layer.image
+        new = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+
+        def put(image: QImage, state: Optional[Dict]):
+            layer.image = image
+            if state and isinstance(layer, ItemLayer):
+                layer.set_transform_state(dict(layer.transform_state(), **state))
+            self.doc.invalidate()
+            self.doc.notify_props_changed()
+
+        from src.ui.editor.undo import UndoCommand
+        put(new, extra_after)
+        cost = old.sizeInBytes() + new.sizeInBytes()
+        self.doc.undo.push(UndoCommand(label, lambda: put(old, extra_before), lambda: put(new, extra_after), cost))
+
+    def _active_pixel_layer(self, what: str):
+        layer = self.doc.active
+        if isinstance(layer, (ImageLayer, RasterLayer)):
+            return layer
+        if isinstance(layer, TextLayer):
+            self._flash(f"Text layers can't use {what} - use the outline / colour settings in Properties, "
+                        "or Layer > Rasterize first.")
+        else:
+            self._flash(f"Select a logo or paint layer first ({what}).")
+        return None
+
+    def _pattern_dialog(self) -> None:
+        if not self._has_content:
+            self._flash("Start a canvas first.")
+            return
+        sel = self.doc.selection
+        area = self.doc.selection_label() if sel.active else "the whole sheet (tip: select panels first with W)"
+        dlg = livery_tools.PatternDialog(QColor(self.canvas.primary), QColor(self.canvas.secondary), area, self,
+                                         EDITOR_QSS + "QDialog { background: #2b2d31; }")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        prm = dlg.params()
+        rect = sel.bbox() if sel.active else self.doc.rect()
+        rect = rect.intersected(self.doc.rect())
+        if rect.isEmpty():
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            centre = (rect.width() / 2.0, rect.height() / 2.0)
+            arr = livery_tools.make_pattern(prm["kind"], rect.width(), rect.height(), prm["c1"], prm["c2"],
+                                            scale=prm["scale"], angle=prm["angle"], width=prm["width"],
+                                            gap=prm["gap"], transparent_bg=prm["transparent_bg"], centre=centre)
+            tile = numpy_rgba_to_qimage(arr)
+            img = new_image(self.doc.width, self.doc.height)
+            ptr = QPainter(img)
+            ptr.drawImage(rect.topLeft(), tile)
+            ptr.end()
+            if sel.active:
+                img = apply_mask_to_image(img, sel.mask)
+            layer = RasterLayer(prm["kind"], img)
+            self.doc.add_layer(layer, label=prm["kind"])
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._flash(f"{prm['kind']} added on its own layer. Move it with V, or set its Finish (e.g. Chrome "
+                    "stripes) in Properties.")
+
+    def _remove_logo_background(self) -> None:
+        layer = self._active_pixel_layer("Remove Background")
+        if layer is None:
+            return
+        arr = qimage_to_numpy_rgba(layer.image)
+        if isinstance(layer, ImageLayer):
+            colour = livery_tools.border_colour(arr)
+        else:
+            c = QColor(self.canvas.primary)
+            colour = (c.red(), c.green(), c.blue())
+        tol, ok = QInputDialog.getInt(
+            self, "Remove Logo Background",
+            f"Remove colour {QColor(*colour).name().upper()} "
+            f"({'taken from the logo edges' if isinstance(layer, ImageLayer) else 'the foreground colour'}).\n"
+            "Tolerance - raise it if a fringe is left, lower it if the logo gets eaten:", 40, 0, 200, 5)
+        if not ok:
+            return
+        out = livery_tools.remove_background(arr, colour, tolerance=tol,
+                                             connected_only=isinstance(layer, ImageLayer))
+        self._replace_layer_image(layer, numpy_rgba_to_qimage(out), "Remove background")
+        self._flash("Background removed. Ctrl+Z to undo, or run it again with a different tolerance.")
+
+    def _recolour_layer(self) -> None:
+        layer = self._active_pixel_layer("Recolour")
+        if layer is None:
+            return
+        c = QColor(self.canvas.primary)
+        out = livery_tools.recolour(qimage_to_numpy_rgba(layer.image), (c.red(), c.green(), c.blue()))
+        self._replace_layer_image(layer, numpy_rgba_to_qimage(out), "Recolour layer")
+        self._flash(f"'{layer.name}' is now {c.name().upper()}. Pick another foreground colour and run it again "
+                    "to change it.")
+
+    def _add_outline(self) -> None:
+        layer = self.doc.active
+        c = QColor(self.canvas.primary)
+        if isinstance(layer, TextLayer):
+            width, ok = QInputDialog.getInt(self, "Add Outline", "Outline width (px):",
+                                            max(6, int(layer.outline_width) or 6), 1, 200)
+            if ok:
+                self._apply_text_props({"outline_width": width, "outline_color": QColor(c)}, "Text outline")
+                self._refresh_properties()
+            return
+        layer = self._active_pixel_layer("Add Outline")
+        if layer is None:
+            return
+        width, ok = QInputDialog.getInt(self, "Add Outline",
+                                        f"Outline width in px (colour = foreground {c.name().upper()}):", 8, 1, 200)
+        if not ok:
+            return
+        arr = qimage_to_numpy_rgba(layer.image)
+        if isinstance(layer, ImageLayer):
+            src_w = max(1, int(round(width / max(0.02, abs(layer.sx)))))   # keep the on-car width in doc px
+            out = livery_tools.add_outline(arr, src_w, (c.red(), c.green(), c.blue()))
+            self._replace_layer_image(layer, numpy_rgba_to_qimage(out), "Add outline")
+        else:
+            out = livery_tools.add_outline(arr, width, (c.red(), c.green(), c.blue()))
+            pad = (out.shape[0] - arr.shape[0]) // 2
+            out = out[pad:pad + arr.shape[0], pad:pad + arr.shape[1]]
+            self._replace_layer_image(layer, numpy_rgba_to_qimage(out), "Add outline")
+        self._flash("Outline added. Ctrl+Z to undo.")
+
+    def _on_chrome_area_changed(self, _=None) -> None:
+        area = self.cmb_chrome_area.currentData()
+        self.canvas.chrome_area = area
+        self.lbl_chrome_tol.setVisible(area == "colour")
+        self.sp_chrome_tol.setVisible(area == "colour")
+
+    def _on_chrome_filled(self, result: dict) -> None:
+        msg = "Chrome added"
+        if result.get("created"):
+            msg += " on a new 'Chrome' layer at the top of BASE PAINT"
+        cut = result.get("cut") or []
+        if cut:
+            names = ", ".join(f"'{n}'" for n in cut[:2]) + (" …" if len(cut) > 2 else "")
+            msg += f" (cut out of {names} so it shows)"
+        self._flash(msg + ". Click more areas, Ctrl+Z to undo. Install on the Chrome base livery.")
+        self.finishesChanged.emit()
+
+    def _make_colour_chrome(self) -> None:
+        """One colour of the active layer -> a Chrome layer underneath; the rest -> a sticker on top (one undo step)."""
+        from src.ui.editor.layers import bake_layer
+
+        layer = self.doc.active
+        if not isinstance(layer, (RasterLayer, ImageLayer)):
+            self._flash("Select the livery layer to split first (e.g. 'Base Livery' from the AI).")
+            return
+        W, H = self.doc.width, self.doc.height
+        arr = qimage_to_numpy_rgba(bake_layer(layer, W, H))
+        dlg = livery_tools.ColourChromeDialog(arr, layer.name, QColor(self.canvas.primary), self,
+                                              EDITOR_QSS + "QDialog { background: #2b2d31; }")
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        prm = dlg.params()
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            sticker_arr, key = livery_tools.split_colour(arr, prm["colour"], prm["tolerance"], prm["softness"])
+            sticker = RasterLayer(f"{layer.name} (sticker)", numpy_rgba_to_qimage(sticker_arr))
+            sticker.finish = "Sticker"
+            sticker.visible, sticker.opacity, sticker.blend = layer.visible, layer.opacity, layer.blend
+            chrome_img = new_image(W, H)
+            chrome_img.fill(QColor(*prm["tint"]))
+            chrome = RasterLayer("Chrome", chrome_img)
+            chrome.finish = "Chrome"
+            bases = [l for l in self.doc.layers if not is_sticker(l) and l is not layer]
+            stickers = [l for l in self.doc.layers if is_sticker(l) and l is not layer]
+            # chrome at the top of BASE PAINT, so no opaque paint layer can hide it; the split livery right above it
+            self.doc.rearrange(bases + [chrome] + [sticker] + stickers, {}, sticker, "Make colour chrome")
+        finally:
+            QApplication.restoreOverrideCursor()
+        share = float((key > 127).mean()) * 100
+        self._flash(f"Done: ~{share:.0f}% of the sheet is now chrome (layer 'Chrome' in BASE PAINT), the rest is the "
+                    "sticker on top. Repaint the Chrome layer to tint it, or add more Chrome layers for coloured "
+                    "chrome bits. Install on the car's Chrome base livery.")
+        self.finishesChanged.emit()
+
+    def _duplicate_mirrored(self) -> None:
+        layer = self.doc.active
+        if layer is None:
+            self._flash("Select the layer to mirror first.")
+            return
+        dup = clone_layer(layer)
+        dup.name = f"{layer.name} (mirrored)"
+        if isinstance(dup, ItemLayer):
+            dup.flip_h = not dup.flip_h
+            dup.x = self.doc.width - layer.x       # mirrored across the sheet's centre line
+            dup.clip = None                        # the other side's panel is a different area
+        elif isinstance(dup, RasterLayer):
+            dup.image = dup.image.mirrored(True, False)
+        self.doc.add_layer(dup, self.doc.active_index + 1, label="Duplicate mirrored")
+        self._flash("Mirrored copy added. Drag it (V) onto the matching panel on the other side - if its text reads "
+                    "backwards there, use right-click > Flip Horizontal.")
+
     def _release_clip(self) -> None:
         layer = self.doc.active
         if layer is not None and layer.clip is not None:
@@ -1764,6 +2339,13 @@ class PaintEditorWidget(QMainWindow):
                                                          " Select panels to confine it to them."))
         self.btn_clip.setEnabled(layer is not None and self.doc.selection.active)
         self.btn_unclip.setEnabled(layer is not None and layer.clip is not None)
+        self.fin_box.setEnabled(layer is not None)
+        if layer is not None:
+            from src.core.finish_maps import FINISH_HELP
+            self.combo_finish.blockSignals(True)
+            self.combo_finish.setCurrentText(layer.finish)
+            self.combo_finish.blockSignals(False)
+            self.lbl_finish_help.setText(FINISH_HELP.get(layer.finish, ""))
         is_item = isinstance(layer, ItemLayer)
         self.item_box.setVisible(is_item)
         if not is_item:
@@ -1782,11 +2364,9 @@ class PaintEditorWidget(QMainWindow):
         if is_text:
             if not self.ed_text.hasFocus() and self.ed_text.toPlainText() != layer.text:
                 self.ed_text.setPlainText(layer.text)
-            self.cmb_font.setCurrentFont(QFont(layer.font_family))
+            self.font_picker.set_font(layer.font_family, layer.font_style, layer.bold, layer.italic)
             if not self.sp_font.hasFocus():
                 self.sp_font.setValue(int(layer.font_size))
-            self.chk_bold.setChecked(layer.bold)
-            self.chk_italic.setChecked(layer.italic)
             self.sw_text.set_color(layer.color)
             self.sw_outline.set_color(layer.outline_color)
             if not self.sp_outline.hasFocus():
@@ -1846,16 +2426,53 @@ class PaintEditorWidget(QMainWindow):
         self.doc.commit_transform(layer, before, after)
 
     def _apply_text_prop(self, key: str, value) -> None:
+        self._apply_text_props({key: value})
+
+    def _apply_text_props(self, changes: Dict, label: str = "Edit text") -> None:
         layer = self.doc.active
         if self._updating_ui or not isinstance(layer, TextLayer):
             return
         before = layer.props()
-        if before.get(key) == value:
+        if all(before.get(k) == v for k, v in changes.items()):
             return
-        after = dict(before, **{key: value})
-        if key == "text":
+        after = dict(before, **changes)
+        if "text" in changes:
+            value = changes["text"]
             after["name"] = (value.splitlines()[0] if value else "Text")[:24]
-        self.doc.set_layer_props(layer, before, after, "Edit text")
+        self.doc.set_layer_props(layer, before, after, label)
+
+    # ---- fonts
+    @staticmethod
+    def _font_changes(family: str, style: str) -> Dict:
+        bold, italic = fonts.style_flags(family, style) if style else (False, False)
+        return {"font_family": family, "font_style": style, "bold": bold, "italic": italic}
+
+    def _remember_text_font(self, family: str, style: str) -> None:
+        self._text_font = {"family": family, "style": style}
+        fonts.save_default(family, style)
+
+    def _on_props_font(self, family: str, style: str) -> None:
+        """Font picked in the Properties panel: change the selected text, and use it for new text too."""
+        self._apply_text_props(self._font_changes(family, style), "Change font")
+        self._remember_text_font(family, style)
+        self.text_font_bar.set_font(family, style)
+
+    def _on_toolbar_font(self, family: str, style: str) -> None:
+        """Font picked in the Text tool's options bar: used for new text, and applied to the selected text."""
+        self._remember_text_font(family, style)
+        if isinstance(self.doc.active, TextLayer):
+            self._apply_text_props(self._font_changes(family, style), "Change font")
+            self._refresh_properties()
+
+    def _on_pen_mode(self, _=None) -> None:
+        self.canvas.pen_mode = self.cmb_pen_mode.currentData()
+        if self.canvas.tool == Tool.PEN:
+            self._set_tool(Tool.PEN)  # refresh which options show
+        self.canvas.update()
+
+    def _on_pen_path_changed(self, n: int) -> None:
+        self.btn_pen_apply.setEnabled(n >= 2)
+        self.btn_pen_cancel.setEnabled(n > 0)
 
     def _pick_text_color(self, key: str) -> None:
         layer = self.doc.active
@@ -1903,7 +2520,12 @@ class PaintEditorWidget(QMainWindow):
     # ================================================================== layer creation
     def _new_paint_layer(self) -> None:
         n = sum(1 for l in self.doc.layers if isinstance(l, RasterLayer))
-        self.doc.add_layer(RasterLayer(f"Paint {n}", new_image(self.doc.width, self.doc.height)), label="New paint layer")
+        layer = RasterLayer(f"Paint {n}", new_image(self.doc.width, self.doc.height))
+        active = self.doc.active
+        if active is not None and is_sticker(active):
+            layer.finish = "Sticker"   # added among the stickers: a hand-painted sticker
+            layer.name = f"Sticker {n}"
+        self.doc.add_layer(layer, label="New paint layer")
 
     def _auto_paint_layer(self) -> None:
         layer = self.doc.active
@@ -2079,6 +2701,9 @@ class PaintEditorWidget(QMainWindow):
         if not ok or not text.strip():
             return
         layer = TextLayer(text.splitlines()[0][:24], text)
+        fam = self._text_font.get("family") or "Arial"
+        layer.set_text_props(self._font_changes(fam, fonts.best_style(fam, True, False,
+                                                                      self._text_font.get("style", ""))))
         clip = self._selection_clip()
         area = clip.bbox() if clip is not None else None
         if area is not None:
@@ -2175,8 +2800,16 @@ class PaintEditorWidget(QMainWindow):
         dlg.setStyleSheet(EDITOR_QSS + "QDialog { background: #2b2d31; }")
         f = QFormLayout(dlg)
         size = QComboBox()
+        guide = qimage_to_pil(self.doc.guide) if self.doc.guide is not None else self._external_guide()
+        if guide is not None and guide.width != guide.height:
+            # non-square template: same shape, short side at the game's 4096 (sharp in game, nothing stretched)
+            from src.core.template_fit import sheet_size
+
+            for s in (4096, 2048):
+                tw, th = sheet_size(guide.size, s)
+                size.addItem(f"{tw} × {th}  (template shape)", (tw, th))
         for s in (4096, 2048, 1024):
-            size.addItem(f"{s} × {s}", s)
+            size.addItem(f"{s} × {s}", (s, s))
         f.addRow("Size", size)
         bg = QComboBox()
         bg.addItem("White", QColor(255, 255, 255))
@@ -2205,9 +2838,8 @@ class PaintEditorWidget(QMainWindow):
                                        QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel)
             if res != QMessageBox.StandardButton.Discard:
                 return
-        s = size.currentData()
-        guide = qimage_to_pil(self.doc.guide) if self.doc.guide is not None else self._external_guide()
-        self.new_canvas(s, s, bg.currentData(), guide)
+        w, h = size.currentData()
+        self.new_canvas(w, h, bg.currentData(), guide)
         self._flash("New canvas ready. Press W and click a panel, then paint - it stays inside the panel.")
 
     def _external_guide(self) -> Optional[Image.Image]:
@@ -2264,8 +2896,7 @@ class PaintEditorWidget(QMainWindow):
 
     def hideEvent(self, e) -> None:
         # floating docks are separate windows: hide them while the Paint tab isn't showing
-        self._hidden_floating = [d for d in (self.dock_color, self.dock_guide, self.dock_panels, self.dock_props,
-                                             self.dock_layers) if d.isFloating() and d.isVisible()]
+        self._hidden_floating = [d for d in self._all_docks() if d.isFloating() and d.isVisible()]
         for d in self._hidden_floating:
             d.hide()
         self.save_workspace()

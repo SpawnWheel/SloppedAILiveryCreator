@@ -43,6 +43,7 @@ class PreparedTemplate:
     original_size: Tuple[int, int]
     layout_text: str = ""              # measured panel list for the prompt ("" when panels couldn't be found)
     panel_count: int = 0
+    notes_text: str = ""               # the user's Template Notes section (also included in layout_text)
 
 
 @dataclass
@@ -88,15 +89,26 @@ def closest_ratio(w: int, h: int) -> str:
     return min(SUPPORTED_RATIOS, key=lambda k: abs(np.log(SUPPORTED_RATIOS[k] / r)))
 
 
-def prepare_for_ai(template: Image.Image, max_dim: int = 2048, as_guide: bool = True) -> PreparedTemplate:
+def prepare_for_ai(template: Image.Image, max_dim: int = 2048, as_guide: bool = True,
+                   refining: bool = False) -> PreparedTemplate:
     """
     Builds Image 1 for the model. With `as_guide` (default) and detectable panels, the template is redrawn as a
-    high-contrast LAYOUT MAP: dark background, light-grey panels with thick black outlines, faint mesh, black
-    number markers. Many AMS2 templates are white lines on light grey - after the model downsizes them the lines
+    high-contrast LAYOUT MAP: dark background, light-grey panels (no outlines - see render_ai_guide), faint mesh,
+    black number markers. Many AMS2 templates are white lines on light grey - after the model downsizes them the lines
     vanish and it sees a blank sheet, so it invents its own layout.
+    The user's Template Notes (up arrows + notes) are drawn on top and explained in the layout text as guidance the
+    model must not reproduce. `refining` is accepted for callers that build the map for a refinement.
     """
+    notes = _template_notes(template) if as_guide else None
     analysis = analyse_template(template) if as_guide else None
-    flat = render_ai_guide(template, analysis) if analysis is not None else flatten_template(template)
+    if analysis is not None:
+        flat = render_ai_guide(template, analysis)
+    else:
+        flat = flatten_template(template)
+    if notes is not None and not notes.is_empty():
+        from src.core.template_notes import draw_marks
+
+        flat = draw_marks(flat, notes)
     w, h = flat.size
     ratio_name = closest_ratio(w, h)
     target_r = SUPPORTED_RATIOS[ratio_name]
@@ -114,12 +126,92 @@ def prepare_for_ai(template: Image.Image, max_dim: int = 2048, as_guide: bool = 
         padded.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
     box = (ox / pw, oy / ph, (ox + w) / pw, (oy + h) / ph)
     layout = describe_layout(analysis, box) if analysis is not None else ""
+    extra = ""
+    if notes is not None:
+        from src.core.template_notes import describe_for_prompt
+
+        extra = describe_for_prompt(notes, box)
+        if extra:
+            layout = (layout + "\n\n" + extra) if layout else extra
     return PreparedTemplate(padded, ratio_name, box, (w, h), layout_text=layout,
-                            panel_count=len(analysis.panels) if analysis is not None else 0)
+                            panel_count=len(analysis.panels) if analysis is not None else 0,
+                            notes_text=extra)
+
+
+def config_get(key: str, default=None):
+    try:
+        from src.core.config import config
+
+        return config.get(key, default)
+    except Exception:
+        return default
+
+
+def _template_notes(template: Image.Image):
+    """The user's saved Template-tab notes for this template (None if none / unreadable)."""
+    try:
+        from src.core import template_notes
+
+        return template_notes.load_notes(template)
+    except Exception as e:  # notes are a bonus - never block a generation over them
+        print(f"[TemplateFit] template notes skipped: {e}")
+        return None
+
+
+GAME_TEXTURE_DIM = 4096   # AMS2 body textures are square (4096 x 4096)
+MAX_SHEET_DIM = 8192      # keeps very tall / wide templates within reasonable editor memory
+
+
+def sheet_size(template_size: Tuple[int, int], game_dim: int = GAME_TEXTURE_DIM,
+               max_dim: int = MAX_SHEET_DIM) -> Tuple[int, int]:
+    """
+    Working-sheet size for a template: the template's proportions with the SHORT side at the game resolution.
+    The game texture is square, so a 2:3 template (e.g. Ginetta G40, 2731 x 4096 sheet at long side 4096) used to
+    be stretched 1.5x sideways on install and looked soft. At 4096 x 6144 both directions keep full detail and
+    install only shrinks. Square templates stay 4096 x 4096. The long side is capped at `max_dim`.
+    """
+    w, h = template_size
+    if w <= 0 or h <= 0:
+        return game_dim, game_dim
+    scale = game_dim / min(w, h)
+    if max(w, h) * scale > max_dim:
+        scale = max_dim / max(w, h)
+    return max(1, round(w * scale)), max(1, round(h * scale))
+
+
+def undo_aspect_fit(output: Image.Image, sent_ratio: float) -> Image.Image:
+    """
+    Image models return fixed pixel sizes that are close to, but not exactly, the requested aspect ratio (Gemini
+    '2:3' = 1696 x 2528 / 848 x 1264 / 3392 x 5056, ratio 0.6709 instead of 0.6667). The model keeps the input's
+    proportions and fills the frame: it scales the input uniformly to cover the output and loses the overflow evenly
+    on the long side. Stretching that output straight back to the template's shape made the paint 0.63% too tall
+    (verified on ginetta_g40_cup, 2026-11-27: every livery ~13 px too high at the top of the 6144 sheet and ~17-21 px
+    too low at the bottom - a dark band along the top of the rear bumper, the light discs below the real lights).
+    This puts the lost strips back (edge pixels repeated) so the result has the sent image's exact proportions.
+    """
+    ow, oh = output.size
+    if ow <= 0 or oh <= 0 or sent_ratio <= 0 or abs(np.log((ow / oh) / sent_ratio)) < 1e-3:
+        return output
+    if ow / oh > sent_ratio:          # output relatively wider: width is complete, top + bottom were cut
+        full_w, full_h = ow, ow / sent_ratio
+    else:                             # output relatively taller: height is complete, left + right were cut
+        full_w, full_h = oh * sent_ratio, oh
+    pad_x, pad_y = (full_w - ow) / 2.0, (full_h - oh) / 2.0
+    px, py = int(round(pad_x)), int(round(pad_y))
+    if px == 0 and py == 0:
+        return output
+    arr = np.asarray(output)
+    pad = ((py, py), (px, px)) + (((0, 0),) if arr.ndim == 3 else ())
+    return Image.fromarray(np.pad(arr, pad, mode="edge"), output.mode)
 
 
 def restore_geometry(output: Image.Image, prep: PreparedTemplate, out_size: Tuple[int, int]) -> Image.Image:
-    """Crops the padding back off the model output and scales it to `out_size`."""
+    """Undoes the model's aspect fit (see undo_aspect_fit), crops the padding back off and scales to `out_size`."""
+    sent_ratio = SUPPORTED_RATIOS.get(prep.aspect_ratio)
+    if sent_ratio is None and prep.image is not None:
+        sent_ratio = prep.image.width / prep.image.height
+    if sent_ratio:
+        output = undo_aspect_fit(output, sent_ratio)
     ow, oh = output.size
     l, t, r, b = prep.content_box
     if (l, t, r, b) != (0.0, 0.0, 1.0, 1.0):
@@ -190,6 +282,7 @@ class Marker:
     rotation: Optional[int] = None           # clockwise degrees of the placeholder text on the sheet (0/90/180/270)
     text: str = ""
     panel: int = -1                          # index into TemplateAnalysis.panels, -1 = none
+    label: str = ""                          # PSD group the placeholder sits in (e.g. 'LSide', 'RSide', 'FSide')
 
 
 @dataclass
@@ -226,13 +319,17 @@ def _cache_key(img: Image.Image) -> tuple:
 
 def register_markers(img: Image.Image, markers: list) -> None:
     """
-    Records placeholder text layers read from a layered template (PSD): [(text, (l, t, r, b) px, rotation_cw)].
+    Records placeholder text layers read from a layered template (PSD):
+    [(text, (l, t, r, b) px, rotation_cw[, group_label])].
     Their exact rotation tells the app which way is up for the panel they sit on.
     """
     w, h = img.size
     ms = []
-    for text, (l, t, r, b), rot in markers:
-        ms.append(Marker((l / w, t / h, r / w, b / h), int(round(rot / 90.0)) * 90 % 360, str(text).strip()))
+    for entry in markers:
+        text, (l, t, r, b), rot = entry[:3]
+        label = str(entry[3]).strip() if len(entry) > 3 and entry[3] else ""
+        ms.append(Marker((l / w, t / h, r / w, b / h), int(round(rot / 90.0)) * 90 % 360, str(text).strip(),
+                         label=label))
     key = _cache_key(img)
     _marker_registry[key] = ms
     _analysis_cache.pop(key, None)
@@ -308,9 +405,16 @@ def analyse_template(img: Image.Image) -> Optional[TemplateAnalysis]:
     mask, lines, unsealed = result
     labels = _split_panels(unsealed, mask)
 
-    # Placeholder numbers/text: pixels clearly darker than the wireframe lines (only if the lines are light).
+    # Placeholder numbers/text: black digits on LIGHT panels (e.g. Caterham: light-grey fill, white mesh, black "35").
+    # Templates with dark panels and white mesh (e.g. Mini Cooper 2020) have no such digits - there the whole panel
+    # interior is dark, and treating it as "placeholder" painted every panel black in the layout map (the AI could
+    # no longer see the panels and invented its own layout, which auto-align then stretched to fit).
     line_lum = np.median(lum[lines]) if lines.any() else 0
-    markers_px = (lum < 110) & mask if line_lum > 160 else np.zeros_like(mask)
+    interior = mask & ~lines
+    fill_lum = np.median(lum[interior]) if interior.any() else 0
+    markers_px = (lum < 110) & mask if (line_lum > 160 and fill_lum > 140) else np.zeros_like(mask)
+    if markers_px.sum() > 0.25 * max(1, mask.sum()):   # digits are small - a quarter of the panels is not a number
+        markers_px = np.zeros_like(mask)
 
     # Panels = label components above a minimum size
     ids, counts = np.unique(labels[labels > 0], return_counts=True)
@@ -326,7 +430,8 @@ def analyse_template(img: Image.Image) -> Optional[TemplateAnalysis]:
     panel_ids = [e[1] for e in entries]
 
     # Markers: exact ones from the PSD text layers if known, otherwise dark-pixel clusters (rotation unknown)
-    markers = [Marker(m.box, m.rotation, m.text) for m in _marker_registry.get(key, [])]
+    known = _marker_registry.get(key, [])
+    markers = [Marker(m.box, m.rotation, m.text, label=m.label) for m in known]
     if not markers and markers_px.any():
         mm = cv2.dilate(markers_px.astype(np.uint8),
                         cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, w // 60),) * 2))
@@ -349,9 +454,13 @@ def analyse_template(img: Image.Image) -> Optional[TemplateAnalysis]:
 
 
 def render_ai_guide(template: Image.Image, analysis: TemplateAnalysis,
-                    only_panel: Optional[int] = None) -> Image.Image:
+                    only_panel: Optional[int] = None, outlines: bool = False,
+                    hide_markers: bool = False) -> Image.Image:
     """High-contrast layout map at the template's original size (see prepare_for_ai).
-    `only_panel` draws just that panel (everything else = background)."""
+    `only_panel` draws just that panel (everything else = background).
+    `outlines` (off by default) draws black panel outlines + seams. Not needed - light-grey panels on the dark
+    background already show the shapes - and the model copies them into its paint as black lines along every
+    panel edge and seam, which then show on the car."""
     h, w = analysis.mask.shape
     mask = analysis.mask if only_panel is None else analysis.panel_mask(only_panel)
     out = np.empty((h, w, 3), np.uint8)
@@ -359,15 +468,17 @@ def render_ai_guide(template: Image.Image, analysis: TemplateAnalysis,
     out[mask] = GUIDE_PANEL
     out[analysis.lines & mask] = GUIDE_MESH
     t = max(3, int(round(9 * w / 4096)))
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * t + 1,) * 2)
-    eroded = cv2.erode(mask.astype(np.uint8), k)
-    out[mask & (eroded == 0)] = GUIDE_OUTLINE
-    if only_panel is None and analysis.labels is not None:
+    if outlines:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * t + 1,) * 2)
+        eroded = cv2.erode(mask.astype(np.uint8), k)
+        out[mask & (eroded == 0)] = GUIDE_OUTLINE
+    if outlines and only_panel is None and analysis.labels is not None:
         # seams between touching panels (e.g. nose / bonnet), so the model sees them as separate pieces
         grad = cv2.morphologyEx(analysis.labels.astype(np.float32), cv2.MORPH_GRADIENT,
                                 cv2.getStructuringElement(cv2.MORPH_RECT, (t, t)))
         out[(grad > 0) & mask] = GUIDE_OUTLINE
-    out[analysis.markers_px & mask] = (0, 0, 0)
+    if not hide_markers:
+        out[analysis.markers_px & mask] = (0, 0, 0)
     img = Image.fromarray(out, "RGB")
     if img.size != template.size:
         img = img.resize(template.size, Image.Resampling.LANCZOS)
@@ -381,20 +492,22 @@ def _where(cx: float, cy: float) -> str:
 
 
 _ROTATION_WORDS = {
-    90: ("stored SIDEWAYS (turned 90 degrees clockwise)",
-         "the tops of all letters, numbers and figures point to the RIGHT of the sheet and text reads from top to "
-         "bottom; the car's ground side is the panel's LEFT edge, so flames/graphics rise from left to right"),
-    180: ("stored UPSIDE-DOWN (turned 180 degrees)",
-          "every word, number and logo must look upside-down on the sheet; the car's ground side is the panel's TOP "
-          "edge, so flames/graphics rise from the top edge DOWNWARD on the sheet"),
-    270: ("stored SIDEWAYS (turned 90 degrees anticlockwise)",
-          "the tops of all letters, numbers and figures point to the LEFT of the sheet and text reads from bottom to "
-          "top; the car's ground side is the panel's RIGHT edge, so flames/graphics rise from right to left"),
+    0: "upright on the sheet - paint it and the rest of that panel's artwork upright",
+    90: "turned 90 degrees clockwise on the sheet (it reads top-to-bottom) - paint the number and the rest of that "
+        "panel's text and logos turned the same way",
+    180: "upside-down on the sheet - paint the number and the rest of that panel's text and logos upside-down too, "
+         "so they read correctly on the car",
+    270: "turned 90 degrees anticlockwise on the sheet (it reads bottom-to-top) - paint the number and the rest of "
+         "that panel's text and logos turned the same way",
 }
 
 
-def describe_layout(analysis: TemplateAnalysis, content_box=(0.0, 0.0, 1.0, 1.0)) -> str:
-    """Text list of the measured panels / markers, in % of Image 1 as sent (padding included)."""
+def describe_layout(analysis: TemplateAnalysis, content_box=(0.0, 0.0, 1.0, 1.0), numbers: bool = True) -> str:
+    """
+    Short, car-specific notes for the prompt: how many panels, and where each race-number placeholder is and which
+    way it faces. (A per-panel coordinate list used to be sent too - image models can't use numbers like that, and
+    the output is aligned/clipped to the template in code afterwards anyway.)
+    """
     l0, t0, r0, b0 = content_box
     sx, sy = r0 - l0, b0 - t0
 
@@ -403,47 +516,23 @@ def describe_layout(analysis: TemplateAnalysis, content_box=(0.0, 0.0, 1.0, 1.0)
         return (100 * (l0 + l * sx), 100 * (t0 + t * sy), 100 * (l0 + r * sx), 100 * (t0 + bb * sy))
 
     lines = [
-        "TEMPLATE LAYOUT (measured from Image 1 by the app - trust these numbers):",
-        f"- Image 1 is a layout map: {len(analysis.panels)} separate light-grey panels with thick black outlines "
-        "on a dark charcoal background. Your output must have exactly these panels, in exactly these places.",
-        "- Panels as % of the image (left-right across, top-bottom down), listed top to bottom:",
+        "TEMPLATE LAYOUT (measured from the template file by the app):",
+        f"- {len(analysis.panels)} panels.",
     ]
-    for i, b in enumerate(analysis.panels, 1):
-        l, t, r, bb = pct(b)
-        shape = "long horizontal strip" if (r - l) > 2.5 * (bb - t) else \
-            "tall vertical strip" if (bb - t) > 2.5 * (r - l) else "block"
-        lines.append(f"  P{i}: x {l:.0f}-{r:.0f}%, y {t:.0f}-{bb:.0f}% ({shape}, {_where((l + r) / 200, (t + bb) / 200)})")
-
-    if analysis.markers:
-        lines.append(f"- {len(analysis.markers)} RACE-NUMBER MARKER(S) (black placeholder digits) - put the race "
-                     "number at each of these places, about the same size:")
-        for i, m in enumerate(analysis.markers, 1):
+    if analysis.markers and numbers:
+        digits = next((m.text for m in analysis.markers if m.text), "")
+        what = f"'{digits}' placeholder" if digits else "black placeholder digits"
+        lines.append(f"- Race number (the one from the brief - the placeholder digits are only a marker): paint it "
+                     f"wherever the {what} is ({len(analysis.markers)} place"
+                     f"{'s' if len(analysis.markers) != 1 else ''}), about the same size:")
+    if analysis.markers and numbers:
+        for m in analysis.markers:
             l, t, r, bb = pct(m.box)
-            on = f" on P{m.panel + 1}" if m.panel >= 0 else ""
-            rot = f", placeholder rotated {m.rotation} deg clockwise" if m.rotation is not None else ""
-            lines.append(f"  M{i}: x {l:.0f}-{r:.0f}%, y {t:.0f}-{bb:.0f}%{on}{rot}")
-
-    known = [m for m in analysis.markers if m.rotation is not None and m.panel >= 0]
-    if known:
-        lines.append("- PANEL ORIENTATION (read from the template file - this is certain, follow it exactly):")
-        done = set()
-        for m in known:
-            if m.panel in done:
-                continue
-            done.add(m.panel)
-            p = f"P{m.panel + 1}"
-            if m.rotation == 0:
-                lines.append(f"  {p} is stored UPRIGHT: paint its text, numbers and graphics upright on the sheet "
-                             "(ground side = bottom edge, graphics rise upward).")
-            else:
-                head, rule = _ROTATION_WORDS[m.rotation]
-                lines.append(f"  {p} is {head}: {rule}. Paint the race number there with the same rotation as the "
-                             "placeholder digits.")
-        lines.append("  Do not 'fix' these panels to look upright on the sheet - upright on the sheet is WRONG for a "
-                     "rotated panel, because the sheet gets wrapped onto the car.")
-    elif analysis.markers:
-        lines.append("  Each marker also shows which way is up for its panel: paint the race number with the SAME "
-                     "rotation as the marker digits, and orient all other artwork on that panel the same way.")
+            where = f"{_where((l + r) / 200, (t + bb) / 200)} of the sheet"
+            name = f", template label '{m.label}'" if m.label else ""
+            facing = f": {_ROTATION_WORDS[m.rotation]}" if m.rotation is not None else \
+                ": paint it facing the same way as the placeholder digits"
+            lines.append(f"  - {where} (x {l:.0f}-{r:.0f}%, y {t:.0f}-{bb:.0f}%{name}){facing}.")
     return "\n".join(lines)
 
 
@@ -583,16 +672,66 @@ def clip_to_islands(output: Image.Image, template: Image.Image, background=(18, 
 
 
 # ----------------------------------------------------------------------------------------------
+# 5: edge padding
+# ----------------------------------------------------------------------------------------------
+
+def _nearest_fill(arr: np.ndarray, source: np.ndarray) -> np.ndarray:
+    """Every pixel takes the colour of its nearest `source` pixel."""
+    _, idx = cv2.distanceTransformWithLabels((~source).astype(np.uint8), cv2.DIST_L2, 5,
+                                             labelType=cv2.DIST_LABEL_PIXEL)
+    ys, xs = np.nonzero(source)
+    lut = np.zeros(idx.max() + 1, np.int64)
+    lut[idx[ys, xs]] = ys * arr.shape[1] + xs
+    flat = arr.reshape(-1, arr.shape[2])
+    return flat[lut[idx]]
+
+
+def clean_panel_edges(output: Image.Image, template: Image.Image, report: Optional[FitReport] = None,
+                      bleed_scale: float = 2.0) -> Image.Image:
+    """
+    Bleeds each panel's edge colours a few pixels out into the empty background around it (edge padding).
+    Texture filtering and mip-maps in game sample a little past the panel edge; with dark background there, it
+    shows as a thin dark line along panel edges. Only background pixels change - the paint inside the panels is
+    left exactly as the model made it. (~18 px on a 4096 sheet.)
+    """
+    if cv2 is None:
+        return output
+    analysis = analyse_template(template)
+    if analysis is None:
+        if report:
+            report.notes.append("edge bleed skipped (template panels not found)")
+        return output
+
+    rgba = output.convert("RGBA")
+    W, H = rgba.size
+    mask = cv2.resize(analysis.mask.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+    if not mask.any():
+        return output
+    t = max(3, int(round(9 * W / 4096)))
+    r = max(1, int(round(bleed_scale * t)))
+    bleed = (cv2.dilate(mask.astype(np.uint8),
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1,) * 2)) > 0) & ~mask
+    arr = np.asarray(rgba).copy()
+    filled = _nearest_fill(arr, mask).reshape(H, W, 4)
+    arr[bleed] = filled[bleed]
+    if report:
+        report.notes.append("panel edges padded")
+    return Image.fromarray(arr, "RGBA")
+
+
+# ----------------------------------------------------------------------------------------------
 # One-call helper used by the app
 # ----------------------------------------------------------------------------------------------
 
 def lock_to_template(output: Image.Image, template: Optional[Image.Image],
                      previous: Optional[Image.Image] = None,
-                     do_align: bool = True, do_clip: bool = True) -> Tuple[Image.Image, FitReport]:
+                     do_align: bool = True, do_clip: bool = True,
+                     do_clean_edges: bool = True) -> Tuple[Image.Image, FitReport]:
     """
     output   - AI result (already cropped/resized to the template's geometry)
     template - the UV wireframe (may be None)
     previous - for refinements: the livery being edited (aligned against when there is no template)
+    do_clean_edges - bleed panel colours into the background around them (hides dark edge lines in game)
     """
     report = FitReport()
     result = output
@@ -607,4 +746,7 @@ def lock_to_template(output: Image.Image, template: Optional[Image.Image],
             result = align(result, previous, use_islands=False, report=report)
     if do_clip and template is not None:
         result = clip_to_islands(result, template, report=report)
+    if do_clean_edges and template is not None:
+        # after clipping, so the colour bled past the panel edges isn't cut away again
+        result = clean_panel_edges(result, template, report=report)
     return result, report

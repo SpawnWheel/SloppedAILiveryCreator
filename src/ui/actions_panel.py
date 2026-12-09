@@ -167,25 +167,28 @@ class ActionsPanel(QGroupBox):
         self.btn_quick_install.setFixedHeight(32)
         self.btn_quick_install.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_quick_install.setToolTip(
-            "Directly install a DDS, PNG, JPG, or TGA livery file to AMS2 without AI generation"
+            "Already have a finished livery (DDS, PNG, JPG or TGA)? Install that file straight to AMS2 -\n"
+            "no AI and no editing. Uses the car, slot and team set on the left."
         )
         self.btn_quick_install.setStyleSheet(
             """
             QPushButton {
-                background-color: #e65100;
-                color: #ffffff;
+                background-color: #2b303c;
+                color: #e0e4ea;
                 font-size: 12px;
-                font-weight: bold;
-                border: none;
+                font-weight: 500;
+                border: 1px solid #3c404b;
                 border-radius: 6px;
                 padding: 6px 14px;
             }
             QPushButton:hover {
-                background-color: #f57c00;
+                background-color: #3b4252;
+                color: #ffffff;
+                border-color: #0078d4;
             }
             QPushButton:disabled {
-                background-color: #3b2314;
-                color: #705545;
+                background-color: #1e2026;
+                color: #555c68;
             }
             """
         )
@@ -195,24 +198,27 @@ class ActionsPanel(QGroupBox):
         # 3. Export Button
         self.btn_export = QPushButton("📦 Export as Shareable ZIP")
         self.btn_export.setFixedHeight(32)
+        self.btn_export.setToolTip("Save the current version as a ZIP (DDS files + XML snippet) to share with other drivers")
         self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_export.setStyleSheet(
             """
             QPushButton {
-                background-color: #1565c0;
-                color: #ffffff;
+                background-color: #2b303c;
+                color: #e0e4ea;
                 font-size: 12px;
-                font-weight: bold;
-                border: none;
+                font-weight: 500;
+                border: 1px solid #3c404b;
                 border-radius: 6px;
                 padding: 6px 14px;
             }
             QPushButton:hover {
-                background-color: #1976d2;
+                background-color: #3b4252;
+                color: #ffffff;
+                border-color: #0078d4;
             }
             QPushButton:disabled {
-                background-color: #1a2736;
-                color: #4a5c70;
+                background-color: #1e2026;
+                color: #555c68;
             }
             """
         )

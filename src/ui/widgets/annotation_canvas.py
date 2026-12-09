@@ -91,10 +91,14 @@ class AnnotationCanvas(QWidget):
         self._current_canvas_pt: Optional[QPoint] = None
 
         self._placeholder_text = (
-            "2D Texture Viewport & Annotation Canvas\n\n"
-            "• Generate or Load a Livery\n"
-            "• Use the Toolbar to Draw Notes & Arrows\n"
-            "• Refine with AI or Commit when satisfied"
+            "Getting started\n\n"
+            "1.  Pick your car (top right) and load its template on the left\n"
+            "2.  Describe the design and add any reference images\n"
+            "3.  Press  ⚡ Generate Livery  below\n\n"
+            "Then draw on the result with the markup tools and Refine it,\n"
+            "or polish it by hand in the Paint Editor tab.\n"
+            "Already have a livery?  Use  📂 Load Livery to Edit.\n"
+            "Want to paint it yourself without AI?  Go to  2 · Paint Editor  ▸  New Blank Canvas."
         )
         self._update_cursor()
 

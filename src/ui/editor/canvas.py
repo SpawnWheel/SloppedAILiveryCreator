@@ -40,9 +40,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.fill import flood_mask, mask_bbox
+from src.core.fill import flood_mask, grow_soft_edges, mask_bbox
 from src.ui.editor.document import EditorDocument
-from src.ui.editor.layers import BLEND_MODES, ItemLayer, RasterLayer, TextLayer, new_image
+from src.ui.editor.layers import (BLEND_MODES, ItemLayer, RasterLayer, TextLayer, bake_layer, composite, is_sticker,
+                                  new_image)
+from src.ui.editor.pen_path import PenPath, mirror, snap45
 from src.ui.editor.masks import (
     apply_mask_to_image,
     combine,
@@ -65,17 +67,22 @@ class Tool:
     RECT = "rect"
     ELLIPSE = "ellipse"
     POLYGON = "polygon"
+    PEN = "pen"
     FILL = "fill"
+    CHROME = "chrome"
     EYEDROPPER = "eyedropper"
     TEXT = "text"
     PAN = "pan"
 
 
-RASTER_TOOLS = {Tool.BRUSH, Tool.ERASER, Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.POLYGON, Tool.FILL, Tool.GRADIENT}
+RASTER_TOOLS = {Tool.BRUSH, Tool.ERASER, Tool.LINE, Tool.RECT, Tool.ELLIPSE, Tool.POLYGON, Tool.PEN, Tool.FILL,
+                Tool.GRADIENT}
+PEN_HIT_PX = 7
 SELECT_TOOLS = {Tool.PANEL, Tool.MARQUEE, Tool.LASSO}
 HANDLE_PX = 9
 ROTATE_OFFSET_PX = 34
 ACCENT = QColor(47, 143, 240)
+CHROME_SILVER = QColor(230, 230, 230)   # plain mirror chrome (same default as Make Colour Chrome)
 
 
 def _checker_brush() -> QBrush:
@@ -99,6 +106,8 @@ class EditorCanvas(QWidget):
     hoverPanelChanged = Signal(int)          # panel index under the cursor (-1 = none)
     colorUsed = Signal(QColor)               # a paint operation used this colour (recent colours)
     contextMenuAt = Signal(QPointF, object)  # document position, global QPoint
+    penPathChanged = Signal(int)             # number of anchors in the pen path (0 = none)
+    chromeFilled = Signal(dict)              # Chrome Fill made an area chrome (result of doc.chrome_fill)
 
     def __init__(self, doc: EditorDocument, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -129,6 +138,17 @@ class EditorCanvas(QWidget):
         self.fill_grow = 2
         self.fill_sample = "guide"  # "guide" | "layer" | "all"
         self.fill_contiguous = True
+        self.chrome_area = "colour"      # colour (connected area of one colour, as seen) | panel (template panel)
+        self.chrome_tolerance = 40
+        self.chrome_tint_mode = "silver"  # silver | foreground
+        self.show_chrome_areas = True      # striped overlay over the parts that will be chrome in game
+        self._chrome_overlay: Optional[QImage] = None   # full-res mask of the chrome areas (alpha)
+        self._chrome_view = None                          # (key, stripes image at screen scale)
+        self._chrome_timer = QTimer(self)
+        self._chrome_timer.setSingleShot(True)
+        self._chrome_timer.setInterval(180)
+        self._chrome_timer.timeout.connect(self._rebuild_chrome_overlay)
+        self.doc.changed.connect(self._schedule_chrome_overlay)
         self.select_op = "replace"  # replace | add | subtract | intersect
         self.marquee_shape = "rect"  # rect | ellipse
         self.panel_by = "panels"     # panels | colour
@@ -139,6 +159,7 @@ class EditorCanvas(QWidget):
         self.show_selection_veil = True
         self.show_selection_edges = True
         self.show_panel_labels = False
+        self.pen_mode = "shape"        # shape | stroke | select
 
         # interaction state
         self._space = False
@@ -158,6 +179,9 @@ class EditorCanvas(QWidget):
         self._last_brush_point: Optional[QPointF] = None
         self._eraser_snapshot: Optional[QImage] = None
         self._poly_points: List[QPointF] = []
+        self._pen = PenPath()
+        self._pen_drag: Optional[dict] = None
+        self._pen_hover: Optional[tuple] = None
         self._lasso_points: List[QPointF] = []
         self._sel_drag_op = "replace"
         self._panel_drag: Optional[dict] = None
@@ -268,7 +292,7 @@ class EditorCanvas(QWidget):
             self.setCursor(Qt.CursorShape.BlankCursor if self.brush_size * self.scale > 6 else Qt.CursorShape.CrossCursor)
         elif self.tool == Tool.TEXT:
             self.setCursor(Qt.CursorShape.IBeamCursor)
-        elif self.tool in (Tool.FILL, Tool.PANEL):
+        elif self.tool in (Tool.FILL, Tool.PANEL, Tool.CHROME):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.setCursor(Qt.CursorShape.CrossCursor)
@@ -343,6 +367,7 @@ class EditorCanvas(QWidget):
         p.save()
         self._clip_to_selection(p)
         self._paint_shape_preview(p)
+        self._paint_pen_preview(p)
         p.restore()
 
         if above is not None:
@@ -351,6 +376,9 @@ class EditorCanvas(QWidget):
             for layer in above_layers:
                 if layer.visible:
                     layer.paint(p)
+
+        if self.show_chrome_areas and self._chrome_overlay is not None:
+            self._draw_chrome_overlay(p)
 
         g = self.doc.guide
         if g is not None and self.doc.guide_visible and self.doc.guide_opacity > 0:
@@ -396,6 +424,7 @@ class EditorCanvas(QWidget):
         self._paint_panel_labels(p)
         self._paint_item_handles(p)
         self._paint_polygon_overlay(p)
+        self._paint_pen_overlay(p)
         self._paint_selection_drag(p)
         self._paint_brush_cursor(p)
         p.end()
@@ -677,6 +706,8 @@ class EditorCanvas(QWidget):
         if e.button() == Qt.MouseButton.RightButton:
             if self.tool == Tool.POLYGON and self._poly_points:
                 self._finish_polygon()
+            elif self.tool == Tool.PEN and len(self._pen) >= 2 and self._pen_drag is None:
+                self.finish_pen()
             else:
                 self.contextMenuAt.emit(dpos, e.globalPosition().toPoint())
             return
@@ -696,11 +727,15 @@ class EditorCanvas(QWidget):
             return
 
         if self.tool == Tool.MOVE:
-            self._begin_move(wpos, dpos)
+            self._begin_move(wpos, dpos, duplicate=alt)
             return
 
         if self.tool == Tool.PANEL:
             self._panel_press(dpos, mods)
+            return
+
+        if self.tool == Tool.CHROME:
+            self._chrome_fill(dpos)
             return
 
         if self.tool in (Tool.MARQUEE, Tool.LASSO):
@@ -708,6 +743,10 @@ class EditorCanvas(QWidget):
             self._drag_start = dpos
             self._drag_now = dpos
             self._lasso_points = [dpos]
+            return
+
+        if self.tool == Tool.PEN:
+            self._pen_press(wpos, dpos, mods)
             return
 
         if self.tool == Tool.POLYGON:
@@ -762,6 +801,10 @@ class EditorCanvas(QWidget):
             self._panel_drag_move(dpos)
             return
 
+        if self._pen_drag is not None:
+            self._pen_drag_move(dpos, e.modifiers())
+            return
+
         if self._drag_start is not None:
             self._drag_now = dpos
             if self.tool == Tool.LASSO:
@@ -779,6 +822,11 @@ class EditorCanvas(QWidget):
             cursors = {"rotate": Qt.CursorShape.CrossCursor, "corner": Qt.CursorShape.SizeFDiagCursor,
                        "edge-x": Qt.CursorShape.SizeHorCursor, "edge-y": Qt.CursorShape.SizeVerCursor}
             self.setCursor(cursors.get(h, Qt.CursorShape.SizeAllCursor))
+
+        if self.tool == Tool.PEN:
+            self._pen_hover = self._pen.hit(wpos, PEN_HIT_PX, self.to_widget) if not self._pen.empty else None
+            self.update()
+            return
 
         if self.tool in (Tool.BRUSH, Tool.ERASER, Tool.POLYGON):
             r = int(self.brush_size * self.scale / 2) + 6
@@ -804,6 +852,10 @@ class EditorCanvas(QWidget):
         if self._panel_drag is not None:
             self._panel_drag_end()
             return
+        if self._pen_drag is not None:
+            self._pen_drag = None
+            self.update()
+            return
         if self._drag_start is not None and self._drag_now is not None:
             a, b = self._drag_start, self._constrained(self._drag_start, self._drag_now)
             self._drag_start = self._drag_now = None
@@ -823,6 +875,9 @@ class EditorCanvas(QWidget):
     def mouseDoubleClickEvent(self, e: QMouseEvent) -> None:
         if self.tool == Tool.POLYGON and len(self._poly_points) >= 3:
             self._finish_polygon()
+        elif self.tool == Tool.PEN and len(self._pen) >= 2:
+            self._pen_drag = None
+            self.finish_pen()
         elif self.tool == Tool.MOVE and isinstance(self.doc.active, TextLayer):
             self.textRequested.emit(QPointF(-1, -1))  # edit existing text
 
@@ -858,6 +913,18 @@ class EditorCanvas(QWidget):
             if k == Qt.Key.Key_Backspace:
                 self._poly_points.pop()
                 self.update()
+                return
+        if self.tool == Tool.PEN and not self._pen.empty:
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.finish_pen()
+                return
+            if k == Qt.Key.Key_Escape:
+                self.cancel_pen()
+                return
+            if k in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
+                self._pen_drag = None
+                self._pen.pop()
+                self._pen_changed()
                 return
         if k == Qt.Key.Key_Escape and (self._drag_start is not None or self._lasso_points):
             self._drag_start = self._drag_now = None
@@ -1195,6 +1262,228 @@ class EditorCanvas(QWidget):
         self.doc.commit_raster(target, rect, before, "Polygon")
         self.colorUsed.emit(QColor(self.primary))
 
+    # ---- pen (bezier paths)
+    def has_pen_path(self) -> bool:
+        return not self._pen.empty
+
+    def _pen_changed(self) -> None:
+        self.penPathChanged.emit(len(self._pen))
+        self.update()
+
+    def cancel_pen(self) -> None:
+        self._pen = PenPath()
+        self._pen_drag = None
+        self._pen_hover = None
+        self._pen_changed()
+
+    def _pen_press(self, wpos: QPointF, dpos: QPointF, mods) -> None:
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        path = self._pen
+        hit = path.hit(wpos, PEN_HIT_PX, self.to_widget) if not path.empty else None
+        if hit is not None:
+            kind, i = hit
+            a = path.anchors[i]
+            if kind in ("in", "out"):
+                self._pen_drag = {"kind": kind, "i": i}
+                return
+            # an anchor
+            if i == 0 and not path.closed and len(path) >= 2 and not alt:
+                path.closed = True                        # close the shape; dragging shapes the joining curve
+                self._pen_drag = {"kind": "close", "i": 0, "start": QPointF(dpos), "had": a.smooth}
+                self.statusMessage.emit("Shape closed - drag points / handles to adjust, Enter to apply.")
+                self._pen_changed()
+                return
+            if alt:                                       # Alt+click: corner <-> smooth
+                if a.smooth:
+                    a.make_corner()
+                    self._pen_drag = None
+                    self._pen_changed()
+                else:
+                    self._pen_drag = {"kind": "convert", "i": i}
+                return
+            self._pen_drag = {"kind": "anchor", "i": i, "last": QPointF(dpos)}
+            return
+        if path.closed:
+            self.statusMessage.emit("The path is closed - press Enter to apply it, Esc to discard it, or drag its "
+                                    "points / handles to adjust it.")
+            return
+        if shift and not path.empty:
+            dpos = snap45(path.anchors[-1].p, dpos)
+        path.add(dpos)
+        self._pen_drag = {"kind": "new", "i": len(path) - 1}
+        self._pen_changed()
+
+    def _pen_drag_move(self, dpos: QPointF, mods) -> None:
+        d = self._pen_drag
+        path = self._pen
+        if d is None or d["i"] >= len(path):
+            self._pen_drag = None
+            return
+        alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+        a = path.anchors[d["i"]]
+        kind = d["kind"]
+        if kind == "anchor":
+            delta = dpos - d["last"]
+            a.move_by(delta.x(), delta.y())
+            d["last"] = QPointF(dpos)
+        elif kind in ("new", "close", "convert"):
+            if kind == "close" and (dpos - d["start"]).manhattanLength() * self.scale < 3:
+                return                                   # a plain click on the first point just closes
+            out = snap45(a.p, dpos) if shift else dpos
+            if alt and kind == "new":                    # Alt: only the out-handle moves (a cusp)
+                a.hout = QPointF(out)
+            elif kind == "close":
+                # dragging on the first point shapes the closing curve: the handle you pull is its in-handle side
+                a.hin = mirror(a.p, out)
+                a.hout = QPointF(out)
+            else:
+                a.set_symmetric(out)
+        elif kind in ("in", "out"):
+            h = snap45(a.p, dpos) if shift else QPointF(dpos)
+            other = a.hin if kind == "out" else a.hout
+            other_len = math.hypot(other.x() - a.p.x(), other.y() - a.p.y())
+            if kind == "out":
+                a.hout = h
+            else:
+                a.hin = h
+            if not alt and other_len > 1e-6:            # keep the curve smooth through the anchor
+                m = mirror(a.p, h, other_len)
+                if kind == "out":
+                    a.hin = m
+                else:
+                    a.hout = m
+        self._pen_changed()
+
+    def _pen_paint_path(self) -> QPainterPath:
+        if self.pen_mode == "stroke":
+            return self._pen.to_path()
+        return self._pen.to_path(close=True)
+
+    def _paint_pen_preview(self, p: QPainter) -> None:
+        """What the shape will look like (document space, clipped to the selection)."""
+        if self.tool != Tool.PEN or len(self._pen) < 2 or self.pen_mode == "select":
+            return
+        p.save()
+        p.setOpacity(self.brush_opacity * 0.85)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self._draw_pen_result(p, self._pen_paint_path())
+        p.restore()
+
+    def _draw_pen_result(self, p: QPainter, path: QPainterPath) -> None:
+        if self.pen_mode == "stroke":
+            p.setPen(self._stroke_pen(self.primary, self.brush_size))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            p.setPen(self._stroke_pen(self.secondary, self.brush_size) if self.shape_outline else Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(self.primary) if self.shape_fill or not self.shape_outline else Qt.BrushStyle.NoBrush)
+        p.drawPath(path)
+
+    def _paint_pen_overlay(self, p: QPainter) -> None:
+        if self.tool != Tool.PEN or self._pen.empty:
+            return
+        path = self._pen
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # the path itself (cosmetic: same thickness at every zoom)
+        p.setTransform(self.view_transform())
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        dark = QPen(QColor(0, 0, 0, 160), 3)
+        dark.setCosmetic(True)
+        line = QPen(ACCENT, 1.5)
+        line.setCosmetic(True)
+        outline = path.to_path()
+        for pen in (dark, line):
+            p.setPen(pen)
+            p.drawPath(outline)
+        if self._pen_drag is None and not path.closed and self._mouse_widget.x() >= 0:
+            to = self._mouse_doc
+            if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+                to = snap45(path.anchors[-1].p, to)
+            band = QPen(ACCENT, 1, Qt.PenStyle.DashLine)
+            band.setCosmetic(True)
+            p.setPen(band)
+            p.drawPath(path.preview_segment(to))
+        p.resetTransform()
+
+        # handles
+        hover = self._pen_hover
+        p.setPen(QPen(QColor(255, 255, 255, 200), 1))
+        for i, a in enumerate(path.anchors):
+            aw = self.to_widget(a.p)
+            for kind, h, has in (("in", a.hin, a.has_in), ("out", a.hout, a.has_out)):
+                if not has:
+                    continue
+                hw = self.to_widget(h)
+                p.setPen(QPen(QColor(0, 0, 0, 150), 3))
+                p.drawLine(aw, hw)
+                p.setPen(QPen(ACCENT, 1.2))
+                p.drawLine(aw, hw)
+                p.setBrush(QColor(255, 255, 255) if hover == (kind, i) else ACCENT)
+                p.setPen(QPen(QColor(0, 0, 0), 1))
+                p.drawEllipse(hw, 4, 4)
+        # anchors
+        for i, a in enumerate(path.anchors):
+            aw = self.to_widget(a.p)
+            closing = i == 0 and not path.closed and len(path) >= 2 and hover == ("anchor", 0)
+            hs = 6 if closing else 4
+            p.setPen(QPen(QColor(0, 0, 0), 1))
+            if closing:
+                p.setBrush(QColor(255, 196, 0))
+            elif hover == ("anchor", i) or i == len(path) - 1:
+                p.setBrush(ACCENT)
+            else:
+                p.setBrush(QColor(255, 255, 255))
+            p.drawRect(QRectF(aw.x() - hs, aw.y() - hs, hs * 2, hs * 2))
+        if (self._pen_drag is None and not path.closed and len(path) >= 2 and hover == ("anchor", 0)
+                and self._mouse_widget.x() >= 0):
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(255, 196, 0), 1.5))
+            p.drawEllipse(self._mouse_widget + QPointF(12, 12), 4, 4)  # Photoshop's little "close" circle
+        p.restore()
+
+    def finish_pen(self) -> None:
+        """Applies the pen path: paints the shape / stroke on the paint layer, or turns it into a selection."""
+        path = self._pen
+        if len(path) < 2:
+            self.statusMessage.emit("Click at least two points with the Pen (drag to make curves).")
+            return
+        mode = self.pen_mode
+        if mode == "select":
+            qp = path.to_path(close=True)
+            polys = qp.toFillPolygons()
+            m = None
+            for poly in polys:
+                pm = polygon_mask(self.doc.width, self.doc.height, list(poly))
+                m = pm if m is None else np.maximum(m, pm)
+            self.cancel_pen()
+            if m is None or not m.any():
+                self.statusMessage.emit("That path doesn't enclose any area.")
+                return
+            self.doc.apply_selection(m, self.select_op, "Pen selection")
+            return
+        target = self._paint_target()
+        if target is None:
+            self.update()
+            return
+        qp = self._pen_paint_path()
+        pad = int(self.brush_size) + 4
+        rect = qp.controlPointRect().toAlignedRect().adjusted(-pad, -pad, pad, pad)
+        rect = rect.intersected(QRect(0, 0, self.doc.width, self.doc.height))
+        if rect.isEmpty():
+            self.cancel_pen()
+            return
+        before = target.image.copy(rect)
+        p = QPainter(target.image)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setOpacity(self.brush_opacity)
+        self._draw_pen_result(p, qp)
+        p.end()
+        self.cancel_pen()
+        self.doc.commit_raster(target, rect, before, "Pen stroke" if mode == "stroke" else "Pen shape")
+        self.colorUsed.emit(QColor(self.primary))
+
     # ---- bucket fill
     def _bucket_fill(self, target: RasterLayer, dpos: QPointF) -> None:
         x, y = int(dpos.x()), int(dpos.y())
@@ -1242,8 +1531,145 @@ class EditorCanvas(QWidget):
         self.doc.commit_raster(target, rect, before, "Fill")
         self.colorUsed.emit(QColor(self.primary))
 
+    # ---- chrome fill
+    def chrome_tint(self) -> QColor:
+        return QColor(self.primary) if self.chrome_tint_mode == "foreground" else QColor(CHROME_SILVER)
+
+    def _chrome_fill(self, dpos: QPointF) -> None:
+        """Click an area (e.g. the white of an AI livery) -> that whole connected area becomes chrome."""
+        x, y = int(dpos.x()), int(dpos.y())
+        if not (0 <= x < self.doc.width and 0 <= y < self.doc.height):
+            return
+        sel = self.doc.selection
+        if sel.active and not sel.contains(x, y):
+            self.statusMessage.emit("That spot is outside the selection - click inside it (or Ctrl+D to deselect).")
+            return
+        panel = self.chrome_area == "panel"
+        if panel and self.doc.guide is None:
+            self.statusMessage.emit("No template outlines loaded - using the colour under the cursor instead.")
+            panel = False
+        top = self._top_layer_at(x, y)
+        cut_from = None
+        if panel:
+            sample = self.doc.guide
+        elif isinstance(top, RasterLayer) and is_sticker(top) and not top.locked:
+            # clicked the sticker's own paint (e.g. the white of a split livery): that colour area on that layer
+            sample, cut_from = top.image, top
+        else:
+            # look at the BASE PAINT only: logos / stickers on top don't cut holes into the chrome, so they can be
+            # moved later without revealing their old outline
+            sample = composite([l for l in self.doc.layers if not is_sticker(l)], self.doc.width, self.doc.height)
+        # grow 1 px in colour mode so the chrome slides under the anti-aliased edge instead of leaving a light halo
+        tol, grow = (40, 2) if panel else (self.chrome_tolerance, 0)
+        self.setCursor(Qt.CursorShape.WaitCursor)
+        try:
+            arr = qimage_to_numpy_rgba(sample)
+            mask = flood_mask(arr, (x, y), tol, grow, True)
+            if mask is not None and not panel:
+                # take the anti-aliased rim too (half-white edge pixels), or a thin light line stays as paint
+                mask = grow_soft_edges(arr, mask, (x, y), tol)
+        finally:
+            self._update_cursor()
+        if mask is None:
+            return
+        if sel.active:
+            mask &= sel.mask > 0
+        if panel and mask.mean() > 0.97:
+            self.statusMessage.emit("The template has no closed outline there - nothing was made chrome.")
+            return
+        result = self.doc.chrome_fill(mask, self.chrome_tint(), cut_from=cut_from)
+        if result is not None:
+            self._rebuild_chrome_overlay()
+            self.chromeFilled.emit(result)
+
+    def _top_layer_at(self, x: int, y: int):
+        """Top-most visible layer that is (mostly) opaque at that pixel."""
+        img = new_image(1, 1)
+        for layer in reversed(self.doc.layers):
+            if not layer.visible:
+                continue
+            img.fill(Qt.GlobalColor.transparent)
+            p = QPainter(img)
+            p.translate(-x, -y)
+            layer.paint(p)
+            p.end()
+            if img.pixelColor(0, 0).alpha() >= 128:
+                return layer
+        return None
+
+    # ---- chrome areas overlay
+    def set_show_chrome_areas(self, on: bool) -> None:
+        self.show_chrome_areas = on
+        self._rebuild_chrome_overlay()
+
+    def _schedule_chrome_overlay(self) -> None:
+        if not self.show_chrome_areas:
+            return
+        if self._chrome_overlay is None and not any(l.finish == "Chrome" for l in self.doc.layers):
+            return
+        self._chrome_timer.start()
+
+    def _rebuild_chrome_overlay(self) -> None:
+        """Full-resolution mask of every pixel that ends up chrome in game: chrome layers, minus whatever the layers
+        above them cover. Stripes are added at screen scale when drawing (_draw_chrome_overlay)."""
+        self._chrome_timer.stop()
+        old = self._chrome_overlay
+        self._chrome_overlay = None
+        self._chrome_view = None
+        layers = [l for l in self.doc.layers if l.visible and l.opacity >= 0.5]
+        if self.show_chrome_areas and any(l.finish == "Chrome" for l in layers):
+            W, H = self.doc.width, self.doc.height
+            mask = new_image(W, H)
+            mask.fill(Qt.GlobalColor.transparent)
+            p = QPainter(mask)
+            started = False
+            for layer in layers:
+                is_chrome = layer.finish == "Chrome"
+                if not (is_chrome or started):
+                    continue              # paint below the first chrome layer can't hide it
+                started = True
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver if is_chrome else
+                                     QPainter.CompositionMode.CompositionMode_DestinationOut)
+                p.drawImage(0, 0, bake_layer(layer, W, H))
+            p.end()
+            self._chrome_overlay = mask
+        if old is not None or self._chrome_overlay is not None:
+            self.update()
+
+    def _draw_chrome_overlay(self, p: QPainter) -> None:
+        """Blue diagonal stripes + outline over the chrome mask, built at screen resolution (sharp edges at any
+        zoom, stripes a constant size on screen) and cached per zoom level."""
+        mask = self._chrome_overlay
+        r = min(1.0, self.scale)
+        key = (mask.cacheKey(), round(r, 4))
+        if self._chrome_view is None or self._chrome_view[0] != key:
+            w = max(1, int(round(mask.width() * r)))
+            h = max(1, int(round(mask.height() * r)))
+            small = mask if r >= 1.0 else mask.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                                      Qt.TransformationMode.SmoothTransformation)
+            a = qimage_to_numpy_rgba(small)[..., 3]
+            inside = a >= 128
+            period = 14 if r < 1.0 else 6           # px of the cached image (= screen px when zoomed out)
+            yy, xx = np.ogrid[0:a.shape[0], 0:a.shape[1]]
+            band = ((xx + yy) // max(1, period // 3)) % 3
+            alpha = np.where(band == 0, 150, np.where(band == 1, 45, 0)).astype(np.uint16)
+            alpha = (alpha * a // 255).astype(np.uint8)
+            edge = inside & ~(np.roll(inside, 1, 0) & np.roll(inside, -1, 0) & np.roll(inside, 1, 1)
+                              & np.roll(inside, -1, 1))
+            alpha[edge] = 235                        # crisp outline around each chrome area
+            rgba = np.zeros(a.shape + (4,), np.uint8)
+            rgba[..., 0], rgba[..., 1], rgba[..., 2] = 40, 180, 255
+            rgba[..., 3] = alpha
+            self._chrome_view = (key, numpy_rgba_to_qimage(rgba))
+        img = self._chrome_view[1]
+        p.save()
+        p.scale(mask.width() / img.width(), mask.height() / img.height())
+        p.drawImage(0, 0, img)
+        p.restore()
+
     # ---- move / transform
-    def _begin_move(self, wpos: QPointF, dpos: QPointF) -> None:
+    def _begin_move(self, wpos: QPointF, dpos: QPointF, duplicate: bool = False) -> None:
+        """duplicate (Alt+drag): drag a copy and leave the original where it is, like Photoshop."""
         layer = self.doc.active
         if isinstance(layer, ItemLayer) and layer.visible:
             h = self._hit_handle(layer, wpos)
@@ -1251,6 +1677,8 @@ class EditorCanvas(QWidget):
                 self._start_xform(layer, h, dpos)
                 return
             if layer.contains(dpos):
+                if duplicate and not layer.locked:
+                    layer = self._duplicate_for_drag(layer)
                 self._start_xform(layer, "move", dpos)
                 return
         # click-select the top-most item under the cursor
@@ -1260,13 +1688,34 @@ class EditorCanvas(QWidget):
                 if l.clip is not None and not self._clip_contains(l, dpos):
                     continue  # the part under the cursor is clipped away
                 self.doc.set_active(i)
+                if duplicate:
+                    l = self._duplicate_for_drag(l)
                 self._start_xform(l, "move", dpos)
                 return
         if isinstance(layer, RasterLayer) and not layer.locked and layer.visible:
+            selected = self.doc.selection.active
+            if duplicate and not selected:
+                layer = self._duplicate_for_drag(layer)
             self._xform_mode = "raster-move"
             self._xform_start_doc = dpos
             self._raster_move_offset = QPointF(0, 0)
-            self._float = self._make_float(layer) if self.doc.selection.active else None
+            self._float = self._make_float(layer) if selected else None
+            if self._float is not None and duplicate:
+                # copy the selected pixels instead of cutting them out
+                self._float["hole"] = layer.image.copy()
+                self._float["copy"] = True
+                self.statusMessage.emit("Alt+drag: moving a copy of the selected pixels.")
+
+    def _duplicate_for_drag(self, layer):
+        """Alt+drag: a copy of the layer right above it becomes the active layer (the one being dragged)."""
+        from src.ui.editor.layers import clone_layer
+
+        copy = clone_layer(layer)
+        copy.name = f"{layer.name} copy"
+        idx = self.doc.layers.index(layer) if layer in self.doc.layers else self.doc.active_index
+        self.doc.add_layer(copy, idx + 1, "Duplicate (Alt+drag)")
+        self.statusMessage.emit(f"Alt+drag: dragging a copy of '{layer.name}' - the original stays where it was.")
+        return copy
 
     @staticmethod
     def _clip_contains(layer, dpos: QPointF) -> bool:
@@ -1388,7 +1837,9 @@ class EditorCanvas(QWidget):
         shifted = apply_mask_to_image(shifted, m)
         result = fl["hole"].copy(r)
         p = QPainter(result)
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+        # cut-and-move fills the hole exactly (Plus); a copy (Alt+drag) lands on top of the untouched pixels
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver if fl.get("copy")
+                             else QPainter.CompositionMode.CompositionMode_Plus)
         p.drawImage(0, 0, shifted)
         p.end()
         p = QPainter(layer.image)

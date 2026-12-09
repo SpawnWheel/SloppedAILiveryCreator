@@ -151,6 +151,30 @@ def _bucket(p: QPainter, c: QColor):
     p.drawPath(drop)
 
 
+def _chrome(p: QPainter, c: QColor):
+    """Chrome Fill: a shiny tile (diagonal reflections) with a sparkle."""
+    p.setPen(_pen(c, 3.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(8, 18, 38, 38), 6, 6)
+    p.save()
+    p.setClipRect(QRectF(8, 18, 38, 38))
+    p.setPen(_pen(c, 5))
+    p.drawLine(QPointF(12, 50), QPointF(34, 22))
+    p.setPen(_pen(c, 2.5))
+    p.drawLine(QPointF(24, 54), QPointF(44, 30))
+    p.restore()
+    star = QPainterPath()
+    cx, cy, r, k = 50.0, 14.0, 11.0, 2.6
+    star.moveTo(cx, cy - r)
+    star.quadTo(cx + k, cy - k, cx + r, cy)
+    star.quadTo(cx + k, cy + k, cx, cy + r)
+    star.quadTo(cx - k, cy + k, cx - r, cy)
+    star.quadTo(cx - k, cy - k, cx, cy - r)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(c)
+    p.drawPath(star)
+
+
 def _line(p: QPainter, c: QColor):
     p.setPen(_pen(c, 5))
     p.drawLine(QPointF(10, 54), QPointF(54, 10))
@@ -369,10 +393,30 @@ def _swap(p: QPainter, c: QColor):
     p.drawPolygon(QPolygonF([QPointF(4, 44), QPointF(14, 58), QPointF(24, 44)]))
 
 
+def _pen_nib(p: QPainter, c: QColor):
+    # Photoshop-style pen nib
+    nib = QPainterPath()
+    nib.moveTo(32, 6)
+    nib.cubicTo(42, 18, 48, 28, 46, 40)
+    nib.lineTo(40, 46)
+    nib.lineTo(24, 46)
+    nib.lineTo(18, 40)
+    nib.cubicTo(16, 28, 22, 18, 32, 6)
+    nib.closeSubpath()
+    p.setPen(_pen(c, 3.5))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(nib)
+    p.drawLine(QPointF(32, 8), QPointF(32, 28))
+    p.setBrush(c)
+    p.drawEllipse(QPointF(32, 31), 3.5, 3.5)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRect(QRectF(23, 50, 18, 8))
+
+
 _DRAW: Dict[str, Callable[[QPainter, QColor], None]] = {
     "move": _move, "panel": _panel, "marquee": _marquee, "lasso": _lasso, "brush": _brush, "eraser": _eraser,
-    "gradient": _gradient, "fill": _bucket, "line": _line, "rect": _rect, "ellipse": _ellipse,
-    "polygon": _polygon, "eyedropper": _eyedropper, "text": _text, "pan": _hand, "zoom": _zoom,
+    "gradient": _gradient, "fill": _bucket, "chrome": _chrome, "line": _line, "rect": _rect, "ellipse": _ellipse,
+    "polygon": _polygon, "pen": _pen_nib, "eyedropper": _eyedropper, "text": _text, "pan": _hand, "zoom": _zoom,
     "undo": _undo, "redo": _redo, "eye": _eye, "lock": _lock, "plus": _plus, "trash": _trash,
     "duplicate": _duplicate, "merge": _merge, "up": _up, "down": _down, "clip": _clip, "fit": _fit,
     "image": _image, "swap": _swap,

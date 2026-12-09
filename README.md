@@ -1,6 +1,6 @@
 # AMS2 AI Livery Studio
 
-A desktop application in Python (PySide6) that automates the creation and installation of custom racing liveries for **Automobilista 2 (AMS2)** using Google Gemini multimodal AI (Nano Banana / Gemini Pro Image).
+A desktop application in Python (PySide6) that automates the creation and installation of custom racing liveries for **Automobilista 2 (AMS2)** using Google Gemini multimodal AI (Nano Banana 2.1 by default, with Gemini Pro Image as a fallback).
 
 ---
 
@@ -34,9 +34,16 @@ A desktop application in Python (PySide6) that automates the creation and instal
    - Or open raw `.dds`, `.png`, `.jpg`, `.tga` files from anywhere on disk.
    - Annotate, iterate with AI refinement, and commit changes back into the game.
 
-6. **Custom Preview Image Upload**:
-   - Upload a custom in-game menu preview (AMS2 uses **2048×600** — see any car's `_dist.xml`), e.g. a showroom screenshot.
+6. **In-Game Menu Preview (2048×768, transparent)**:
+   - **✨ From Screenshot…** — load a screenshot of the finished livery in AMS2. Gemini finds the car, its outline and
+     tyre contact points; the app cuts it out (keeping the car exactly as framed), places it on a transparent **2048×768** canvas and lets you
+     fine-tune rotation / size / position / mirror / edge softness. Save it as a PNG and/or use it as the preview.
+     No API key? Drag a box around the car on the screenshot and it is cut out locally (OpenCV GrabCut; dark ground
+     shadow under the body may stay). `pip install rembg` adds an optional local matting model.
+   - **Upload…** uses an image as-is (centre-cropped to 8:3, never stretched).
    - Seamless 1-click fallback to the auto-generated flatpack crop.
+   - Why 2048×768 and not the 2048×600 the `_dist.xml` mentions: the game shows previews in an ~8:3 frame, so
+     2048×600 images look squashed from the sides. Published skin packs that look right use 2048×760/768 DXT5.
 
 7. **Image Processing & Alpha Reflectivity Injector**:
    - Writes the **Gloss** level into the BODY alpha channel (AMS2's "paint fx" mask):
@@ -49,12 +56,12 @@ A desktop application in Python (PySide6) that automates the creation and instal
      that base paint's shine shows. For chrome/metallic, choose that base livery and leave Gloss on *Gloss*.
    - Gloss is never sent to the AI: the AI paints flat, unlit colour and the game supplies all lighting.
    - Resizes textures to 4096×4096px (4K).
-   - Generates 2048×600px AMS2 UI menu preview images.
+   - Generates 2048×768px AMS2 UI menu preview images (transparency kept).
 
 8. **DDS Conversion via Microsoft DirectXTex**:
    - Automatically downloads and bundles `texconv.exe`.
    - Converts textures to **BC3/DXT5** with full mipmaps (`-m 0`).
-   - Converts preview images and wheel rims to **BC1/DXT1**, rim blur textures to **BC3/DXT5**.
+   - Converts wheel rims to **BC1/DXT1**, previews and rim blur textures to **BC3/DXT5** (alpha).
    - Decompresses and imports existing DDS liveries into full-fidelity RGBA images.
 
 9. **Safe, Non-Destructive AMS2 Installation & Backup**:
@@ -110,6 +117,14 @@ A desktop application in Python (PySide6) that automates the creation and instal
    - **📥 Import AI Result…** loads the downloaded image as a new version (`vN (Other AI)`), removes the padding and
      auto-aligns it to the template. Change the folder with the `prompt_pack_dir` config key.
 
+14. **📝 Template Notes tab** — tell the app about a car's template once, and every livery for that car benefits:
+   - **Seams**: which panel edges meet on the real car (side panel ↔ bonnet, roof ↔ sides…). The app suggests them,
+     you answer Yes / No. Stripes and colours then continue across panels: the AI is shown the seams, the app lines up
+     the paint at each seam after generating, and the Paint Editor can carry paint and **wrap logos** across them.
+   - **Zones**: boxes for the race number, licence plate, driver name, sponsor areas and keep-clear areas, with an
+     arrow for "up on the car". The app stamps the number / plate / name itself, exactly in the box.
+   - Saved per template — see [Template Notes: wrapping liveries around panels](#-template-notes-wrapping-liveries-around-panels).
+
 ---
 
 ## 🛞 How wheels work in AMS2
@@ -139,7 +154,240 @@ in the **Wheels / Rims** tab. You need the rim textures from the car's template 
 `Ctrl+Alt+G` clip layer to selection · `Ctrl+Z`/`Ctrl+Y` undo/redo · `Ctrl+Enter` apply as new version
 
 **Brush & view:** `[` `]` size · `Shift+[` `Shift+]` hardness · `1`–`0` opacity · `X` swap colours · `D` black/white ·
-wheel zoom · `Ctrl+0` fit · `Ctrl+1` 100% · arrows nudge a decal (Shift = 10px) · `Alt+1`…`Alt+4` switch tabs
+wheel zoom · `Ctrl+0` fit · `Ctrl+1` 100% · arrows nudge a decal (Shift = 10px) · `Alt+1`…`Alt+5` switch tabs
+
+---
+
+## ✏️ Editing an installed livery (preview, rims, a quick decal)
+
+1. **File → Open Existing Livery…** (or **📂 Load Livery to Edit…**) → *Installed in AMS2* → pick the car and slot.
+   This fills in the car, slot, team, base livery, body, preview and rims for you.
+2. Change only what you want:
+   - **Preview only** — *✨ From Screenshot…* or *Upload…* (or drop an image) in the **In-Game Menu Preview** box.
+   - **Rims** — recolour / AI / paint them in the **Wheels / Rims** tab, or ✕ one to go back to the base livery's rim.
+   - **Add something to the livery** — **Paint Editor** tab → add your decal / text → **Apply as New Version**.
+3. **Install to AMS2** with the same car + slot. The Install tab shows what will happen, e.g.
+   *"Updating #51 in place - keeping body, rim as-is, rebuilding preview"*.
+
+What the install does for a loaded livery:
+- Files you didn't change are **not rebuilt** — the existing DDS is kept byte-for-byte (no recompression loss).
+- Changed files are written into the livery's **own folder** (a new folder only if another slot shares it).
+- When the body changes, its original **paint-fx mask (alpha)** is kept, so matte / chrome / gloss areas stay as they
+  were. Pick a Gloss level after loading if you *want* to replace it with one flat level.
+- Install to a different slot or car = a fresh copy; the original livery is left untouched.
+
+---
+
+## 📝 Template Notes: wrapping liveries around panels
+
+### Why liveries don't wrap on their own
+
+A UV template is the car's body cut into flat pieces (*panels* or *islands*) and laid out on one sheet. The left side
+and the bonnet are two separate pieces, often far apart, turned different ways and at slightly different scales.
+On the car they touch; on the sheet nothing says so. So without help:
+
+- the **AI** sees separate grey shapes and has no way to know that a stripe leaving the top of the side panel must
+  come back in at the edge of the bonnet, and
+- in the **Paint Editor** a stripe simply stops at the panel edge.
+
+The **5 · Template Notes** tab is where you tell the app which edges meet (**seams**), and where the number, plate and
+name go (**zones**). You do it **once per car**; it is saved with the template and used every time you generate or
+paint for that car. Everything in the tab is optional — skip what you don't need.
+
+### What you need
+
+- The car's template loaded in the **AI Generation** tab (drag & drop the PSD / PNG / ZIP as usual).
+- A template with clear panel outlines. If the app can't find separate panels, zones still work but tags and seams
+  don't (the tab tells you).
+
+Open the tab with **Alt+5**, the **5 · Template Notes** tab, or the *📝 Set up number, plate & seams for this
+template ›* link under the template in the AI Generation tab.
+
+### The screen
+
+- **Left:** the template, redrawn as light-grey panels on a dark background (the same map the AI gets).
+  Mouse wheel = zoom, **Ctrl+drag** or middle-drag = pan, double-click empty space = fit.
+- **Right:** four steps, top to bottom.
+- **Three modes** at the top right — **Select (S)**, **Zone (Z)**, **Link (L)**. The bar under the template always
+  says what a click does in the current mode.
+
+### Step 1 · Tag panels (about a minute)
+
+Tags tell the app what each piece is, which makes the seam suggestions far better (a bonnet can meet a side; a
+left side never meets a right side).
+
+1. Make sure **Select (S)** is on.
+2. Click a panel on the template — it turns blue.
+3. Click the matching part on the little top-down car picture (**▲ front** is at the top; *Left side* is the car's
+   left, i.e. the driver's side in a left-hand-drive car).
+   Parts not on the picture: **Rear wing**, **Mirror**, **Other**. **Untag** removes the tag.
+4. Repeat for the big panels: **Hood, Left side, Right side, Roof, Nose, Tail** (and Rear deck if the car has one).
+   Several pieces can share a tag — e.g. a side split into door + fender: tag both *Left side*.
+5. **One piece that covers several parts?** Some templates unwrap e.g. both sides *and* the roof as a single piece
+   (the Ginetta G40 does: clicking one side selects the whole big shape). Select it once, then click **every** part
+   it covers — *Left side*, *Roof*, *Right side*. Each click adds a tag (they show as *Roof + Left side + Right side*);
+   clicking a part again removes it, **Untag** removes them all.
+
+You don't have to tag vents, mirrors, slivers or small trim — leave them.
+
+> **Joined pieces don't need seams between their parts.** Where the side and the roof are one piece on the sheet,
+> paint already flows straight from one to the other — the AI is told so, too. Seams are only for places where the
+> car is **cut apart** on the sheet: on the Ginetta that's the bonnet against the front of each side (the
+> wings / fenders), and the bumpers against the sides. A seam can also join two edges of the *same* piece — where a
+> wrap-around piece is cut open — link those by hand (click one edge, then the other).
+
+> Tip: once any panel is tagged, **Suggest seams** only looks at tagged panels. That keeps the suggestions focused —
+> tag every panel you want seams for.
+
+### Step 2 · Seams (yes / no questions)
+
+1. Press **✨ Suggest seams**. Pairs of edges the app thinks meet on the car light up in matching colours, dashed,
+   numbered, with a **dot at the same end** of both edges. They also appear in the list with a confidence (e.g. `? 72%`).
+2. The first suggestion is selected (drawn thicker, with a white halo). Look at both edges and answer:
+   - **✔ Yes** — they meet on the car. The line turns solid and the next unanswered suggestion is selected.
+   - **✖ No** — they don't. It's removed and won't be suggested again.
+   - **Flip** — they meet, but the dots aren't at the same end of the two edges (e.g. front of the bonnet matched to
+     the back of the side). Flip, then Yes.
+3. **✔ All** says Yes to every suggestion still waiting — only use it once you've checked them.
+4. Press **Suggest seams** again any time; it skips edges that are already linked and pairs you said No to.
+
+**When a seam is missing or wrong — link it by hand:**
+
+1. Switch to **Link (L)**.
+2. **Click** right on the edge of the first panel to take the whole edge between two corners, **or drag along** the
+   edge from where the seam starts to where it ends (for a seam that covers only part of a long edge, e.g. the part of
+   the side panel's top edge that meets the bonnet). It turns white.
+3. Click (or drag along) the matching edge on the other panel. The seam is saved straight away, already confirmed,
+   with the direction worked out automatically. If the dots end up at opposite ends, select it and press **Flip**.
+4. **Esc** cancels a half-made link.
+
+To remove a seam: click it (Select mode) or pick it in the list, then **✖ No**, **🗑** or **Del**.
+
+**What a good seam looks like:** the two edges are the same length on the car (roughly the same length on the sheet)
+and the same shape mirrored — where one bulges out, the other curves in. Typical seams: side top edge ↔ bonnet edge,
+side ↔ roof edge, nose ↔ bonnet front edge, side ↔ nose / tail corners.
+
+### Step 3 · Zones (number, plate, name…)
+
+1. Pick what goes there from the list: **Race number, Licence plate, Driver name, Sponsor area, Keep clear**.
+   Picking switches to **Zone (Z)** mode.
+2. **Drag a box** on the template where it goes.
+3. Check the **arrow** in the box: it points to "up" on the car. Panels are often stored sideways or upside-down on the
+   sheet, so a number on the left side may need the arrow pointing down or sideways. Select the zone and press
+   **⟳** to turn it 90° at a time. (A new zone on a panel that already has a rotated placeholder or zone copies its
+   direction.)
+4. Optional: **Fixed text for this zone** — e.g. a different number on the roof, or a plate that always reads the same.
+5. Draw one zone per place: race numbers usually go on both sides and the bonnet/roof — that's three zones.
+
+Click a zone to select it; **🗑** or **Del** deletes it.
+
+What the zones do:
+
+| Zone | With *Stamp…after AI generation* on | With it off |
+|---|---|---|
+| Race number | AI leaves it plain, the app draws the number | AI is told where (and which way up) to paint it |
+| Licence plate | the app draws a plate with your text | AI is told to paint a plate there |
+| Driver name | the app draws the name | AI is told to paint it there |
+| Sponsor area | AI is asked for a sponsor logo there | same |
+| Keep clear | AI is asked for plain body colour only | same |
+
+Race-number zones also replace the template's own placeholder digits, so the app's upright pass (re-painting
+sideways / upside-down panels the right way up) uses your boxes too.
+
+### Step 4 · Text and AI options
+
+- **Race number** — leave empty to take it from your design brief (`#42`, `number 42`…).
+- **Plate text** — e.g. `AMS 2`. Empty = plates aren't stamped.
+- **Name** — leave empty to use the Driver Name from the Install & Export tab.
+- **Font** — any installed font (default Arial Black). Numbers get a contrasting outline; the colour (white or black)
+  is chosen from the paint underneath.
+- **Stamp number / plate / name after AI generation** — see the table above.
+- **Line up paint at seams after AI generation** — the seam fix described below.
+- **Show confirmed seams to the AI (coloured marks)** — matching coloured dashes in the dark background next to both
+  edges of each seam, plus a sentence in the prompt explaining them. The background is cut away after generation, so
+  the dashes can never end up on the car.
+
+All four steps save automatically (the top of the sidebar says *Saved: 4 tagged · 2 seams · 2 zones*).
+
+### What happens when you press ⚡ Generate Livery
+
+With notes saved for the loaded template:
+
+1. The AI gets the template **with the seam marks** and a **TEMPLATE NOTES FROM THE USER** section in the prompt:
+   - which panel is which car part (from your tags),
+   - each zone's position on the sheet and which way is up, and what to do there — stamped zones and keep-clear
+     zones are to be left *plain* (the panel's own paint colour, not the dark background),
+   - every seam by colour, e.g. *"red: Left side (edge at x 22-58%, y 15%, dot at …) joins Hood / bonnet (…)"*, and
+     the rule: paint each pair as if the two panels were one piece folded along that seam — a stripe that meets one
+     edge 30% of the way from its dot enters the other edge 30% of the way from its dot.
+
+   When the app stamps the numbers, the template's placeholder digits are left off the map and the map-reading rules
+   say there are no numbers to paint. Custom prompts (*View / Edit Full Prompt*) still get the notes added.
+   **Refine with AI** gets the same notes, except stamped zones read *"keep the number / plate / name that's there"*,
+   so refinements don't paint over them.
+2. The result is aligned and clipped to the template as before.
+3. **Seam fix:** for each confirmed seam the app compares the paint just inside both edges. If a stripe or colour
+   block reaches both edges but is a few pixels off, or a slightly different shade, it slides and blends a narrow band
+   (≈2% of the sheet) on both sides so they meet. Where the paint on the two sides doesn't match at all (the AI didn't
+   wrap that design), it **leaves it alone** — it never smears a design to fake a match.
+4. **Stamping:** the number, plate and name are drawn into their zones.
+
+The status bar reports what happened, e.g. *"2 seams lined up; seam 3: paint doesn't meet (left as is); text stamped"*.
+The upright pass and Copy for Other AI use the notes too: Copy for Other AI gets the seam marks and zone text, and
+results imported back get the seam fix (but aren't stamped).
+
+### Wrapping by hand in the Paint Editor
+
+**Livery → Seams (Template Notes)** has three commands. Each one puts its result on a **new layer**, so you can move,
+erase, mask or delete it afterwards.
+
+**Line Up Paint at Seams** — the same seam fix as above, on what you've painted so far. Run it after painting stripes
+on both panels that almost meet.
+
+**Continue Paint Across Seams…** — carries paint from one panel over onto the panel it meets:
+1. Paint the stripe / colour on one panel (e.g. the left side), right up to the edge.
+2. Press `W` and click that panel (Shift+click to add more panels) to select it.
+3. Run the command and choose how far into the other panel (pixels; full strength for the first 60%, then fading).
+4. For every linked edge of the selected panels, the colours at that edge continue straight into the partner panel.
+   Then paint on from there, or erase what you don't want.
+
+**Wrap Layer Across Seams** — logos and text across panels:
+1. Place the logo (or text) where you want it on one panel, letting it **hang off the edge** at a linked seam — e.g.
+   a sponsor that should start on the side and run up onto the bonnet. The overhang lands on the dark background
+   on the sheet; that's expected.
+2. Select the logo's layer and run the command.
+3. The part hanging past the edge is folded onto the partner panel as if the sheet were bent along the seam: same
+   position along the edge, same distance in (scaled if the two panels are unwrapped at different sizes). It appears
+   as a new layer *"<logo> (wrapped)"* with the same opacity, blend and finish.
+4. Hide the overhang on the sheet: select the logo's own panel (`W`, click it), select the logo layer, then
+   **Layer → Clip Layer to Selection** (`Ctrl+Alt+G`).
+5. Moved or resized the logo afterwards? Delete the *(wrapped)* layer and run the command again.
+
+The fold follows the edge in a straight line, which is exact for most seams. On a strongly curved seam a large logo
+can look slightly bent across it — keep the part that crosses a curved seam small.
+
+### Where notes are saved
+
+`Documents/AMS2 Livery Studio/Template Notes/<id>.json` — one small JSON file per template (the id comes from the
+template image, so the same template file finds its notes again, whatever its file name). Change the folder with the
+`template_notes_dir` config key. Copy a file to share a car's setup with a friend who uses the same template.
+
+Config keys: `stamp_text_after_ai`, `seam_fix_after_ai`, `template_seam_marks` (all on by default), `stamp_number`,
+`stamp_plate`, `stamp_name`, `stamp_font`, `stamp_plate_colour` (default `#f2f2f2`).
+
+### Troubleshooting
+
+- **"Couldn't find separate panels in this template"** — the template has no clear outlines (e.g. a photo-like
+  template). Zones still work; seams need panels.
+- **Suggestions are rubbish** — tag the big panels first, then suggest again. Messy templates with lots of small
+  pieces will need some links by hand (Link mode).
+- **The seam fix didn't change anything** — the status bar says *"paint doesn't meet"*: the AI didn't carry that design
+  across. Generate again, or paint it across in the Paint Editor (Continue Paint / Wrap Layer).
+- **Stripes now meet but in a V** — the dots were at opposite ends: select the seam, press **Flip**.
+- **Number is upside-down / sideways** — select its zone and press **⟳** until the arrow points to the car's roof
+  (side zones) or the car's front (bonnet / roof zones, depending on the car).
+- **Nothing was stamped** — the number comes from *Race number* or the brief, plate text must be filled in, the name
+  comes from *Name* or the Driver Name, and *Stamp…after AI generation* must be ticked.
 
 ---
 
@@ -172,7 +420,32 @@ Dependencies:
    - Set the environment variable: `set GEMINI_API_KEY=AIzaSy...`
    - Or open the app, click **File -> Settings / API Key...**, and paste your key.
 
+
+### AI model settings
+
+- **Model:** `gemini-nano-banana-2.1` (Nano Banana 2.1). Older configs that still point at
+  `gemini-3.1-flash-image` are moved to it automatically; the older models stay in the list as fallbacks.
+- **Thinking:** `high` on every livery / panel / refinement / wheel request (config key `ai_thinking_level`).
+- **Google Search grounding:** Web Search **and** Image Search are switched on for image requests, so the model can
+  look up real sponsor logos, team colours and reference photos (config key `ai_search_types`, e.g. `["web", "image"]`,
+  `["image"]`, or `[]` to turn it off). Grounded requests are billed separately by Google after the free monthly allowance.
+  Requires `google-genai >= 1.67` — run `pip install -U -r requirements.txt`.
+
 ### 3. Launch the Application
+
+Double-click **`AMS2 Livery Studio.pyw`** to start the studio without a console window (Windows runs `.pyw`
+files with `pythonw.exe`). What the console would have shown is written to
+`%APPDATA%\AMS2 AI Livery Studio\logs\studio.log` (the previous run is kept as `studio.previous.log`), and an
+unexpected error pops up a message box pointing at that file.
+
+Desktop shortcut with the app icon (PowerShell):
+
+```powershell
+$s=(New-Object -ComObject WScript.Shell).CreateShortcut("$([Environment]::GetFolderPath('Desktop'))\AMS2 AI Livery Studio.lnk"); $s.TargetPath=(Get-Command pythonw).Source; $s.Arguments='"' + (Resolve-Path 'AMS2 Livery Studio.pyw') + '"'; $s.WorkingDirectory=(Get-Location).Path; $s.IconLocation=(Resolve-Path 'assets\app.ico').Path; $s.Save()
+```
+(run it from the project folder)
+
+With a console (handy for debugging):
 
 ```bash
 python main.py
@@ -185,6 +458,9 @@ python main.py
 1. **AI Generation tab — Template or Existing Livery**:
    - Drag & drop a UV wireframe image or ZIP from your AMS2 template collection.
    - *Or* click **📂 Load Livery to Edit...** to pull an existing car livery from your AMS2 Overrides or an image/DDS file!
+   - *Optional, once per car:* **Template Notes tab** — link the panel edges that meet (for designs that wrap from
+     the sides onto the bonnet) and box where the number / plate / name go. See
+     [Template Notes](#-template-notes-wrapping-liveries-around-panels).
 2. **AI Generation tab — References & Prompt**:
    - Upload reference images and describe your theme, driver name, and numbers.
 3. **AI Generation tab — Preview, Draw Annotations & Refine**:
@@ -196,7 +472,9 @@ python main.py
    - Switch to the **🖌 Paint Editor** tab (or click **Edit in Paint Editor**) to select panels and paint inside
      them, add sponsor PNGs and numbers that stay within their panels, then **Apply as New Version**.
    - When satisfied, click **✅ Commit Livery**!
-   - Optionally upload a custom screenshot/render in the **In-Game Menu Preview** box, or leave it on Auto (flatpack).
+   - Optionally build the preview with **✨ From Screenshot…** (or *Upload…* an image) in the **In-Game Menu Preview**
+     box, or leave it on Auto (flatpack). Typical loop: install → screenshot the car in game → From Screenshot →
+     Install again (only the preview is rebuilt).
 4. **Install & Export tab — AMS2 Target**:
    - Select the car folder (e.g. `bmw_m4_gt3`), Livery ID (e.g. `51`) and **Base Livery** (read from the car's `_dist.xml`).
    - Enter your Team Name and Driver Name.
@@ -219,6 +497,19 @@ python -m unittest discover -s tests -p "test_*.py" -v
 ## 📝 Changelog
 
 ### Unreleased
+- **📝 Template Notes tab**: per-template panel tags, seams (suggested from edge shape / mesh vertices, confirmed with
+  Yes / No, or linked by hand) and zones (number, plate, name, sponsor, keep clear). Seams are shown to the AI as
+  coloured background marks and lined up after generation; number / plate / name are stamped into their zones. Paint
+  Editor: *Livery → Seams* — Line Up Paint, Continue Paint Across Seams, Wrap Layer Across Seams (logos across
+  panels). (`src/core/template_notes.py`, `src/core/seams.py`, `src/ui/template_notes_panel.py`,
+  `src/ui/text_stamp.py`)
+- **Preview from Screenshot**: AI-assisted cut-out, levelling and framing of an in-game screenshot into a transparent
+  2048×768 preview PNG (`src/core/preview_builder.py`, `src/ui/preview_screenshot_dialog.py`).
+- **Previews are now 2048×768 DXT5** (were 2048×600 DXT1): fixes previews looking squashed from the sides in game and
+  keeps transparent backgrounds. Uploaded images are centre-cropped, never stretched.
+- **Edit an installed livery in place**: after *Open Existing Livery*, Install only rebuilds what you changed (e.g. just
+  the preview), keeps the untouched DDS files and the original body alpha mask, writes into the livery's own folder,
+  and removes rims you cleared (previously a cleared rim stayed in the XML).
 - **Tabbed, Photoshop-style layout**: AI Generation · Paint Editor · Wheels / Rims · Install & Export tabs; the Paint
   Editor is now a tab with a floating toolbox, options bar and dockable panels instead of a pop-up window.
 - **Panel selection**: select one or more template panels and every paint tool stays inside them; pasted PNGs and text

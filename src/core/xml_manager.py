@@ -26,7 +26,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from xml.sax.saxutils import quoteattr
 
 _COMMENT = re.compile(r"<!--.*?-->", re.S)
@@ -145,6 +145,7 @@ class XMLManager:
         old_elem: Optional[ET.Element],
         indent: str,
         nl: str,
+        remove_textures: Optional[Set[str]] = None,
     ) -> str:
         inner = indent + "    "
         lines = [
@@ -157,7 +158,7 @@ class XMLManager:
 
         # Keep anything we don't manage (other TEXTURE names, HEADLIGHTPROJECTION, ...)
         if old_elem is not None:
-            managed = {n.upper() for n in textures}
+            managed = {n.upper() for n in textures} | {n.upper() for n in (remove_textures or ())}
             for child in list(old_elem):
                 if not isinstance(child.tag, str) or child.tag == "PREVIEWIMAGE":
                     continue
@@ -177,11 +178,14 @@ class XMLManager:
         rel_preview_path: str,
         base_livery: str = "Default",
         extra_textures: Optional[Dict[str, str]] = None,
+        remove_textures: Optional[Iterable[str]] = None,
     ) -> None:
         """
         Inserts or replaces the LIVERY_OVERRIDE for `livery_id`. Every other override, every comment
         and every texture entry we don't manage is kept exactly as it was.
         extra_textures: {TEXTURE_NAME: relative_path}, e.g. {"WHEELDIFF": "team\\wheel_diff.dds"}
+        remove_textures: TEXTURE names to drop from the existing block (e.g. a rim the user cleared,
+        so the base livery's stock rim is used again).
         """
         xml_path = Path(xml_path)
         id_str = str(livery_id).strip()
@@ -192,6 +196,7 @@ class XMLManager:
         for k, v in (extra_textures or {}).items():
             textures[k.upper()] = v.replace("/", "\\")
         preview = rel_preview_path.replace("/", "\\")
+        removed = {n.upper() for n in (remove_textures or ())} - set(textures)
 
         target: Optional[Tuple[int, int, ET.Element]] = None
         for start, end, block in _iter_blocks(text):
@@ -205,7 +210,7 @@ class XMLManager:
             line_start = text.rfind("\n", 0, start) + 1
             indent = re.match(r"[ \t]*", text[line_start:start]).group(0)
             new_block = XMLManager._build_block(
-                id_str, team_name, base_livery or "Default", preview, textures, old, indent, nl
+                id_str, team_name, base_livery or "Default", preview, textures, old, indent, nl, removed
             )
             text = text[:start] + new_block + text[end:]
         else:

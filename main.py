@@ -12,6 +12,7 @@ if str(root_dir) not in sys.path:
     sys.path.insert(0, str(root_dir))
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 import qdarktheme
 
@@ -29,6 +30,9 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName(APP_ORGANIZATION)
+    icon = root_dir / "assets" / "app.ico"
+    if icon.exists():
+        app.setWindowIcon(QIcon(str(icon)))
 
     # Apply modern dark theme
     additional_qss = """

@@ -114,6 +114,35 @@ def _dilate(mask: np.ndarray, radius: int) -> np.ndarray:
     return out
 
 
+def grow_soft_edges(rgba: np.ndarray, mask: np.ndarray, seed: Tuple[int, int], tolerance: int,
+                    radius: int = 3, factor: float = 3.0) -> np.ndarray:
+    """
+    Adds the anti-aliased rim around a filled area: pixels within `radius` px of the mask whose colour is still
+    within `tolerance * factor` of the seed colour (a half-white / half-purple edge pixel), plus a plain 1 px ring
+    (square, so corners are covered too). Solid neighbouring colours stay out.
+    """
+    bb = mask_bbox(mask)
+    if bb is None:
+        return mask
+    h, w = mask.shape
+    bx, by, bw, bh = bb
+    x0, y0 = max(0, bx - radius), max(0, by - radius)
+    x1, y1 = min(w, bx + bw + radius), min(h, by + bh + radius)
+    sub = mask[y0:y1, x0:x1]
+    if cv2 is not None:
+        near = cv2.dilate(sub.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (radius * 2 + 1, radius * 2 + 1))
+        ring = (cv2.dilate(sub.astype(np.uint8), k) > 0) & ~sub
+    else:
+        near = _dilate(sub, 1)
+        ring = _dilate(sub, radius) & ~sub
+    ref = rgba[seed[1], seed[0], :4].astype(np.int16)
+    diff = np.abs(rgba[y0:y1, x0:x1, :4].astype(np.int16) - ref).max(axis=2)
+    out = mask.copy()
+    out[y0:y1, x0:x1] = sub | near | (ring & (diff <= min(255, int(tolerance * factor))))
+    return out
+
+
 def mask_bbox(mask: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
     """(x, y, w, h) of True pixels, or None."""
     rows = np.flatnonzero(mask.any(axis=1))

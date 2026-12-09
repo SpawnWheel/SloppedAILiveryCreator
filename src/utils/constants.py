@@ -10,14 +10,14 @@ APP_NAME = "AMS2 AI Livery Studio"
 APP_VERSION = "1.1.0"
 APP_ORGANIZATION = "SimModding"
 
-# Gloss level -> BODY alpha value (0-255).
-# In AMS2 the BODY texture's alpha channel is the "paint fx" mask (see any car's _dist.xml): it controls how
-# strongly the BASE LIVERY's paint shader (clear-coat gloss, metallic flake, chrome...) shows through.
-#   255 = full effect of the base paint (glossy on a normal base)
-#    80 = mostly flat / matte
-# The *type* of paint (metallic, chrome, matte shader) comes from the Base Livery chosen in the Install & Export tab;
-# this setting only controls how much of it you get. That's why "Metallic" / "Chrome" are not options here -
-# pick a Metallic / Chrome base livery instead (if the car has one).
+# Gloss level -> BODY alpha value (0-255) for normal paint on a normal ("Default") base livery.
+# In AMS2 the BODY texture's alpha channel is the "paint fx" mask (see any car's _dist.xml).
+#   Default base:          255 = regular glossy paint, lower = less shine.
+#   Matte / *Metallic base: the OTHER way round - BLACK (0) = full matte / metallic effect, WHITE = regular gloss
+#                          (Reiza forum community tests). The installer uses 0 for Paint pixels on those bases
+#                          (src/core/finish_maps.py) - this table is not used there.
+# Chrome is not an alpha thing at all: it comes from the FRESNEL map (black = chrome), which the Paint Editor's
+# layer finishes produce. See src/core/finish_maps.py.
 FINISH_ALPHA_MAP = {
     "Gloss": 255,
     "Semi-Gloss": 210,
@@ -51,9 +51,12 @@ def normalize_finish(name: str) -> str:
 DEFAULT_RESOLUTION = 4096  # Standard 4K livery texture
 
 # UI Preview image spec for AMS2.
-# Every car's <car>_dist.xml states: "a PREVIEWIMAGE element ... for use in the game's UI (2048 x 600 px)"
+# The car _dist.xml files say "(2048 x 600 px)", but the game shows the preview in a ~8:3 frame: 2048x600 images
+# come out stretched vertically (cars look squashed from the sides). Previews in published skin packs that look
+# right in game are 2048x768 / 2048x760, DXT5 with a transparent background - so that is what we build.
 PREVIEW_WIDTH = 2048
-PREVIEW_HEIGHT = 600
+PREVIEW_HEIGHT = 768
+PREVIEW_DDS_FORMAT = "BC3_UNORM"  # DXT5: keeps the transparent background (DXT1 has no usable alpha)
 
 # Texture slots the studio knows how to build, keyed by the AMS2 <TEXTURE NAME="..."> value.
 # Specs come straight from the car _dist.xml files shipped with AMS2:
@@ -66,6 +69,17 @@ TEXTURE_SPECS = {
     "WHEELBLURDIFF": {"file": "wheel_blur_diff", "size": 1024, "format": "BC3_UNORM", "label": "Wheel Rim (Blur / Spinning)"},
 }
 WHEEL_TEXTURE_NAMES = ["WHEELDIFF", "WHEELBLURDIFF"]
+
+# Body finish maps (chrome / sticker / matte areas - see src/core/finish_maps.py). Written only when a livery uses
+# chrome. Kept out of TEXTURE_SPECS on purpose: they are generated from the Paint Editor's layer finishes, never
+# loaded back in as editable textures.
+#   SPEC    - specular map  - 4096 x 4096, DXT5 with MIPs
+#   FRESNEL - fresnel map (black = chrome) - 4096 x 4096, DXT1 with MIPs
+FINISH_TEXTURE_SPECS = {
+    "SPEC": {"file": "body_spec", "size": 4096, "format": "BC3_UNORM", "label": "Specular map"},
+    "FRESNEL": {"file": "body_fresnel", "size": 4096, "format": "BC1_UNORM", "label": "Fresnel (chrome) map"},
+}
+FINISH_TEXTURE_NAMES = list(FINISH_TEXTURE_SPECS)
 
 DEFAULT_BASE_LIVERY = "Default"
 
@@ -92,16 +106,27 @@ TEXCONV_DOWNLOAD_URL = (
     "https://github.com/microsoft/DirectXTex/releases/latest/download/texconv.exe"
 )
 
-# AI Models (Gemini Flash Image / Gemini Pro Image)
-DEFAULT_AI_MODEL = "gemini-3.1-flash-image"
+# AI Models
+# Nano Banana 2.1 (gemini-nano-banana-2.1) is the main model: thinking levels minimal / medium / high, 1K-4K output,
+# and grounding with Google Web Search + Image Search. The older IDs stay as fallbacks if a key can't reach it.
+DEFAULT_AI_MODEL = "gemini-nano-banana-2.1"
 FALLBACK_AI_MODEL = "gemini-3-pro-image"
 AVAILABLE_AI_MODELS = [
+    "gemini-nano-banana-2.1",
     "gemini-3.1-flash-image",
     "gemini-3-pro-image",
     "gemini-3.1-flash-image-preview",
     "gemini-3-pro-image-preview",
     "gemini-2.5-flash-image",
 ]
+# Models that were the default in earlier versions. A saved config still pointing at one of these is moved to
+# DEFAULT_AI_MODEL on load (a model the user picked on purpose that isn't in this list is left alone).
+PREVIOUS_DEFAULT_AI_MODELS = {"gemini-3.1-flash-image", "gemini-3.1-flash-image-preview", "gemini-2.5-flash-image"}
+
+# Google Search grounding for image requests (config key `ai_search_types`): "web" = Google Web Search,
+# "image" = Google Image Search (Nano Banana 2.1 / Gemini 3.1 Flash Image only). [] = no search tool.
+DEFAULT_SEARCH_TYPES = ["web", "image"]
+
 
 # Auto-discovery for AMS2 Overrides Path across Steam libraries and Documents
 def get_default_ams2_path() -> Path:

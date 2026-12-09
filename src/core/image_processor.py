@@ -54,22 +54,42 @@ class ImageProcessor:
         """
         if image.size == (target_dim, target_dim):
             return image
-        return image.resize((target_dim, target_dim), resample=Image.Resampling.LANCZOS)
+        return ImageProcessor.resize_keep_colour(image, (target_dim, target_dim))
+
+    @staticmethod
+    def resize_keep_colour(image: Image.Image, size: Tuple[int, int]) -> Image.Image:
+        """
+        Lanczos resize that keeps colour and alpha independent.
+        Pillow resizes RGBA in premultiplied space, so every pixel with alpha 0 comes out BLACK. For AMS2 the body
+        alpha is a paint-fx mask, not transparency (Matte / Metallic bases: alpha 0 = full effect), so the colour
+        under it must survive - resizing RGBA directly turned whole Matte / Metallic liveries black.
+        """
+        if image.size == tuple(size):
+            return image
+        if image.mode not in ("RGBA", "LA"):
+            return image.resize(size, resample=Image.Resampling.LANCZOS)
+        colour = image.convert("RGB").resize(size, resample=Image.Resampling.LANCZOS)
+        alpha = image.getchannel("A").resize(size, resample=Image.Resampling.LANCZOS)
+        colour.putalpha(alpha)
+        return colour if image.mode == "RGBA" else colour.convert("LA")
 
     @staticmethod
     def generate_preview_thumbnail(
         image: Image.Image, width: int = PREVIEW_WIDTH, height: int = PREVIEW_HEIGHT
     ) -> Image.Image:
         """
-        Generates the AMS2 UI preview image (2048 x 600 px by default, per the car _dist.xml spec).
-        Uses centre cropping and Lanczos resampling.
+        Generates the AMS2 UI preview image (PREVIEW_WIDTH x PREVIEW_HEIGHT, 2048 x 768).
+        Centre-crops to the exact aspect ratio (never stretches) and keeps transparency, so cut-out
+        car previews made with "From Screenshot" stay transparent in game.
         """
-        rgb_img = image.convert("RGB")
+        rgba = image.convert("RGBA")
+        if rgba.size == (width, height):
+            return rgba.copy()
 
-        # Fit and crop to the exact target aspect ratio
+        # Fit and crop to the exact target aspect ratio (premultiplied: no dark halos around cut-outs)
         thumb = ImageOps.fit(
-            rgb_img, (width, height), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5)
-        )
+            rgba.convert("RGBa"), (width, height), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5)
+        ).convert("RGBA")
         return thumb
 
     @staticmethod

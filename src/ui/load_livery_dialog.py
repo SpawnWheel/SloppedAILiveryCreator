@@ -40,7 +40,8 @@ class LoadLiveryDialog(QDialog):
     either from AMS2 Overrides car XMLs or directly from DDS/PNG/JPG files.
     """
 
-    # (texture, preview, car, id, team_name, meta) - meta: {"base_livery": str, "extra_images": {NAME: Image}}
+    # (texture, preview, car, id, team_name, meta)
+    # meta: {"base_livery": str, "extra_images": {NAME: Image}, "source": {car, livery_id, paths, stamps} or None}
     liverySelected = Signal(object, object, str, int, str, object)
 
     def __init__(self, initial_car: str = "", parent: Optional[QWidget] = None):
@@ -299,7 +300,9 @@ class LoadLiveryDialog(QDialog):
                 extras = meta.get("extra_images") or {}
                 self.liverySelected.emit(
                     tex_img, prev_img, car, lid, team,
-                    {"base_livery": meta.get("base_livery", ""), "extra_images": extras},
+                    # "source" = where each file lives, so Install can update this livery in place
+                    {"base_livery": meta.get("base_livery", ""), "extra_images": extras,
+                     "source": meta.get("source")},
                 )
                 self.accept()
             except Exception as e:

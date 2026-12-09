@@ -32,6 +32,7 @@ from PySide6.QtGui import (
 )
 
 from src.ui.editor.masks import mask_bbox, mask_from_png_bytes, mask_to_alpha_qimage, mask_to_path, mask_to_png_bytes
+from src.ui.editor.fonts import make_font
 
 BLEND_MODES = {
     "Normal": QPainter.CompositionMode.CompositionMode_SourceOver,
@@ -51,6 +52,7 @@ def new_image(w: int, h: int) -> QImage:
 
 class Layer:
     kind = "base"
+    default_finish = "Paint"  # in-game finish (src/core/finish_maps.py): Paint / Chrome / Sticker / Matte / Metallic
 
     def __init__(self, name: str):
         self.uid = uuid.uuid4().hex[:10]
@@ -60,6 +62,7 @@ class Layer:
         self.blend = "Normal"
         self.locked = False
         self.clip: Optional["LayerClip"] = None  # restricts where the layer shows (e.g. selected panels)
+        self.finish = self.default_finish
 
     # interface
     def paint_content(self, painter: QPainter) -> None:
@@ -80,10 +83,10 @@ class Layer:
 
     def props(self) -> Dict:
         return {"name": self.name, "visible": self.visible, "opacity": self.opacity,
-                "blend": self.blend, "locked": self.locked}
+                "blend": self.blend, "locked": self.locked, "finish": self.finish}
 
     def set_props(self, d: Dict) -> None:
-        for k in ("name", "visible", "opacity", "blend", "locked"):
+        for k in ("name", "visible", "opacity", "blend", "locked", "finish"):
             if k in d:
                 setattr(self, k, d[k])
 
@@ -223,6 +226,7 @@ class ItemLayer(Layer):
 
 class ImageLayer(ItemLayer):
     kind = "image"
+    default_finish = "Sticker"  # placed logos / decals are vinyl stickers: never chrome, even on a chrome car
 
     def __init__(self, name: str, image: QImage):
         super().__init__(name)
@@ -234,11 +238,13 @@ class ImageLayer(ItemLayer):
 
 class TextLayer(ItemLayer):
     kind = "text"
+    default_finish = "Sticker"
 
     def __init__(self, name: str = "Text", text: str = "42"):
         super().__init__(name)
         self.text = text
         self.font_family = "Arial"
+        self.font_style = ""  # e.g. "Black", "Condensed Bold"; "" = use the bold / italic flags (old projects)
         self.font_size = 220
         self.bold = True
         self.italic = False
@@ -250,7 +256,7 @@ class TextLayer(ItemLayer):
         self._cache_key = None
 
     def _key(self):
-        return (self.text, self.font_family, self.font_size, self.bold, self.italic,
+        return (self.text, self.font_family, self.font_style, self.font_size, self.bold, self.italic,
                 self.color.rgba(), self.outline_color.rgba(), self.outline_width, self.letter_spacing)
 
     def invalidate(self) -> None:
@@ -260,10 +266,7 @@ class TextLayer(ItemLayer):
         key = self._key()
         if self._cache is not None and self._cache_key == key:
             return self._cache
-        font = QFont(self.font_family)
-        font.setPixelSize(max(4, int(self.font_size)))
-        font.setBold(self.bold)
-        font.setItalic(self.italic)
+        font = make_font(self.font_family, self.font_style, self.bold, self.italic, int(self.font_size))
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, self.letter_spacing)
 
         lines = (self.text or " ").split("\n")
@@ -295,7 +298,8 @@ class TextLayer(ItemLayer):
         return img
 
     def text_props(self) -> Dict:
-        return {"text": self.text, "font_family": self.font_family, "font_size": self.font_size,
+        return {"text": self.text, "font_family": self.font_family, "font_style": self.font_style,
+                "font_size": self.font_size,
                 "bold": self.bold, "italic": self.italic, "color": self.color.name(QColor.NameFormat.HexArgb),
                 "outline_color": self.outline_color.name(QColor.NameFormat.HexArgb),
                 "outline_width": self.outline_width, "letter_spacing": self.letter_spacing}
@@ -383,8 +387,38 @@ def bake_layer(layer: Layer, w: int, h: int) -> QImage:
 
 def rasterize_item(layer: Layer, w: int, h: int) -> RasterLayer:
     r = RasterLayer(layer.name, bake_layer(layer, w, h))
-    r.opacity, r.blend, r.visible = layer.opacity, layer.blend, layer.visible
+    r.opacity, r.blend, r.visible, r.finish = layer.opacity, layer.blend, layer.visible, layer.finish
     return r
+
+
+def is_sticker(layer: Layer) -> bool:
+    """Layers in the STICKERS & DECALS group (always above the BASE PAINT group, glossy vinyl in game)."""
+    return layer.finish == "Sticker"
+
+
+def uses_finishes(layers: List[Layer]) -> bool:
+    """True when any visible layer has a finish that needs the per-pixel finish map (anything but Paint/Sticker
+    on its own - a Sticker only matters on top of chrome / matte / metallic, but it is cheap to include)."""
+    return any(l.visible and l.finish != "Paint" for l in layers)
+
+
+def finish_label_map(layers: List[Layer], w: int, h: int) -> Optional[np.ndarray]:
+    """
+    Per-pixel finish label (src/core/finish_maps.py indices) from the layer stack, bottom to top: wherever a visible
+    layer is mostly opaque, its finish wins. None when every layer is plain Paint (nothing special to write).
+    """
+    from src.core.finish_maps import finish_index
+    from src.ui.editor.masks import qimage_alpha
+
+    if not uses_finishes(layers):
+        return None
+    labels = np.zeros((h, w), np.uint8)
+    for layer in layers:
+        if not layer.visible or layer.opacity < 0.5:
+            continue
+        a = qimage_alpha(bake_layer(layer, w, h))
+        labels[a >= 128] = finish_index(layer.finish)
+    return labels
 
 
 # ------------------------------------------------------------------------------

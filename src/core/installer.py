@@ -5,8 +5,8 @@ AMS2 Livery Installer with auto-discovery, timestamped backups, and one-click ro
 import datetime
 import os
 import shutil
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path, PureWindowsPath
+from typing import Dict, Iterable, List, Optional, Tuple
 from PIL import Image
 
 from src.core.config import config
@@ -14,7 +14,13 @@ from src.core.dds_converter import DDSConverter
 from src.core.image_processor import ImageProcessor
 from src.core.xml_manager import XMLManager
 from src.core.car_profile import CarProfile, load_car_profile
-from src.utils.constants import DEFAULT_BASE_LIVERY, TEXTURE_SPECS, get_default_ams2_path
+from src.utils.constants import (
+    DEFAULT_BASE_LIVERY,
+    FINISH_TEXTURE_SPECS,
+    PREVIEW_DDS_FORMAT,
+    TEXTURE_SPECS,
+    get_default_ams2_path,
+)
 from src.utils.file_helpers import slugify
 
 # Built-in car folder suggestions when Overrides folder is empty / not yet created
@@ -92,36 +98,51 @@ class LiveryInstaller:
         finish_type: str = "Gloss",
         custom_preview_image: Optional[Image.Image] = None,
         extra_textures: Optional[Dict[str, Image.Image]] = None,
+        skip: Iterable[str] = (),
+        body_alpha: Optional[Image.Image] = None,
+        finish_textures: Optional[Dict[str, Image.Image]] = None,
     ) -> Dict[str, Path]:
         """
         Builds every DDS for one livery into `skin_dir` and returns {TEXTURE_NAME or 'PREVIEW': path}.
           BODY          -> body.dds (4096, BC3/DXT5 + mips, alpha = finish / paint fx)
-          PREVIEW       -> preview.dds (2048x600, BC1/DXT1)
+          PREVIEW       -> preview.dds (2048x768, BC3/DXT5 - transparent background kept)
           WHEELDIFF     -> wheel_diff.dds (1024, BC1/DXT1 + mips)
           WHEELBLURDIFF -> wheel_blur_diff.dds (1024, BC3/DXT5 + mips)
         finish_type "__preserve__" keeps the incoming alpha channel untouched.
+        body_alpha: take the BODY alpha (paint fx mask) from this image instead of the gloss level - used
+            when editing an installed livery, so its original gloss / matte / chrome areas survive the edit.
+        skip: asset names ('BODY', 'PREVIEW', 'WHEELDIFF', ...) not to build - their existing files are reused.
+        finish_textures: {'SPEC': img, 'FRESNEL': img} chrome / sticker maps (src/core/finish_maps.py)
+          SPEC          -> body_spec.dds (4096, BC3/DXT5 + mips)
+          FRESNEL       -> body_fresnel.dds (4096, BC1/DXT1 + mips, black = chrome)
         """
         skin_dir.mkdir(parents=True, exist_ok=True)
         out: Dict[str, Path] = {}
+        skip = {n.upper() for n in skip}
 
-        if finish_type == "__preserve__":
-            processed = texture_image.convert("RGBA")
-        else:
-            processed = ImageProcessor.apply_finish(texture_image, finish_type)
-        processed = ImageProcessor.resize_texture(processed, TEXTURE_SPECS["BODY"]["size"])
-        out["BODY"] = DDSConverter.convert_image_to_dds(
-            image=processed, output_dir=skin_dir, base_filename="body",
-            format_type="BC3_UNORM", generate_mipmaps=True,
-        )
+        if "BODY" not in skip:
+            if body_alpha is not None:
+                processed = LiveryInstaller.merge_body_alpha(texture_image, body_alpha)
+            elif finish_type == "__preserve__":
+                processed = texture_image.convert("RGBA")
+            else:
+                processed = ImageProcessor.apply_finish(texture_image, finish_type)
+            processed = ImageProcessor.resize_texture(processed, TEXTURE_SPECS["BODY"]["size"])
+            out["BODY"] = DDSConverter.convert_image_to_dds(
+                image=processed, output_dir=skin_dir, base_filename="body",
+                format_type="BC3_UNORM", generate_mipmaps=True,
+            )
 
-        preview_src = custom_preview_image if custom_preview_image is not None else texture_image
-        out["PREVIEW"] = DDSConverter.convert_image_to_dds(
-            image=ImageProcessor.generate_preview_thumbnail(preview_src), output_dir=skin_dir,
-            base_filename="preview", format_type="BC1_UNORM", generate_mipmaps=False,
-        )
+        if "PREVIEW" not in skip:
+            # the body texture's alpha is the gloss mask, not transparency -> auto previews are opaque
+            preview_src = custom_preview_image if custom_preview_image is not None else texture_image.convert("RGB")
+            out["PREVIEW"] = DDSConverter.convert_image_to_dds(
+                image=ImageProcessor.generate_preview_thumbnail(preview_src), output_dir=skin_dir,
+                base_filename="preview", format_type=PREVIEW_DDS_FORMAT, generate_mipmaps=False,
+            )
 
         for name, img in (extra_textures or {}).items():
-            if img is None:
+            if img is None or name.upper() in skip:
                 continue
             spec = TEXTURE_SPECS.get(name.upper())
             if spec is None:
@@ -133,7 +154,82 @@ class LiveryInstaller:
                 image=tex, output_dir=skin_dir, base_filename=spec["file"],
                 format_type=spec["format"], generate_mipmaps=True,
             )
+
+        for name, img in (finish_textures or {}).items():
+            spec = FINISH_TEXTURE_SPECS.get(name.upper())
+            if img is None or spec is None or name.upper() in skip:
+                continue
+            tex = ImageProcessor.resize_texture(img.convert("RGBA"), spec["size"])
+            if spec["format"].startswith("BC1"):
+                tex = tex.convert("RGB").convert("RGBA")  # fresnel has no alpha
+            out[name.upper()] = DDSConverter.convert_image_to_dds(
+                image=tex, output_dir=skin_dir, base_filename=spec["file"],
+                format_type=spec["format"], generate_mipmaps=True,
+            )
         return out
+
+    @staticmethod
+    def stale_paint_entry(xml_path: Path, livery_id: int) -> bool:
+        """
+        True when the slot has a PAINT texture pointing at its own BODY file - written by an earlier build of this
+        app. Verified in game (ginetta_g40_cup, 2026-11-26): on the Matte base, PAINT = body.dds made the car turn
+        dark with triangle artefacts from a distance; BODY alone works at every distance. Never write PAINT.
+        """
+        try:
+            tex = (XMLManager.check_collision(xml_path, livery_id) or {}).get("textures") or {}
+            tex = {k.upper(): (v or "").replace("/", "\\").lower() for k, v in tex.items()}
+            return bool(tex.get("PAINT")) and tex.get("PAINT") == tex.get("BODY")
+        except Exception:
+            return False
+
+    @staticmethod
+    def merge_body_alpha(texture_image: Image.Image, alpha_source: Image.Image) -> Image.Image:
+        """RGB from `texture_image` + alpha (paint fx mask) from `alpha_source`, resized to match."""
+        rgba = texture_image.convert("RGBA")
+        src = alpha_source if alpha_source.mode in ("RGBA", "LA", "L") else alpha_source.convert("RGBA")
+        alpha = src.getchannel("A") if src.mode in ("RGBA", "LA") else src
+        if alpha.size != rgba.size:
+            alpha = alpha.resize(rgba.size, Image.Resampling.LANCZOS)
+        rgba.putalpha(alpha)
+        return rgba
+
+    @staticmethod
+    def file_stamp(car_folder_name: str, rel_path: str) -> Optional[Tuple[int, int]]:
+        """(size, mtime_ns) of a file referenced from the car XML, or None if it doesn't exist."""
+        if not rel_path:
+            return None
+        f = LiveryInstaller.get_overrides_path() / car_folder_name / rel_path.replace("\\", "/").lstrip("/")
+        try:
+            st = f.stat()
+            return (st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    @staticmethod
+    def reusable_folder(car_folder_name: str, livery_id: int, rel_path: str) -> Optional[str]:
+        """
+        The sub-folder (relative to the car folder) that holds `rel_path`, if changed files for this livery
+        can safely be written there: it must be a real sub-folder inside the car folder and no OTHER livery
+        slot may use files from it (otherwise editing this one would change that one too).
+        """
+        if not rel_path:
+            return None
+        parent = PureWindowsPath(rel_path.replace("/", "\\").lstrip("\\")).parent
+        parts = [p for p in parent.parts if p not in ("", ".")]
+        if not parts or ".." in parts or parent.is_absolute() or parent.drive:
+            return None
+        folder = "\\".join(parts)
+        key = folder.lower()
+        xml_path = LiveryInstaller.get_car_xml_path(car_folder_name)
+        for entry in XMLManager.parse_overrides(xml_path):
+            if entry["livery_id"] == str(livery_id).strip():
+                continue
+            used = [entry.get("preview_path", "")] + list((entry.get("textures") or {}).values())
+            for p in used:
+                p_parent = str(PureWindowsPath(p.replace("/", "\\").lstrip("\\")).parent).lower()
+                if p and p_parent == key:
+                    return None
+        return folder
 
     @staticmethod
     def create_backup(xml_path: Path) -> Optional[Path]:
@@ -241,6 +337,19 @@ class LiveryInstaller:
                     print(f"[LiveryInstaller] Could not load {name} texture: {e}")
         meta["extra_images"] = extra_images
 
+        # Where every loaded file came from, so a later install can reuse the ones the user didn't touch
+        source_paths: Dict[str, str] = {"BODY": meta.get("texture_path", "")}
+        if preview_image is not None:
+            source_paths["PREVIEW"] = meta.get("preview_path", "")
+        for name in extra_images:
+            source_paths[name] = (meta.get("textures") or {}).get(name, "")
+        meta["source"] = {
+            "car": car_folder_name,
+            "livery_id": int(livery_id),
+            "paths": source_paths,
+            "stamps": {n: LiveryInstaller.file_stamp(car_folder_name, p) for n, p in source_paths.items()},
+        }
+
         return texture_image, preview_image, meta
 
     @staticmethod
@@ -254,21 +363,49 @@ class LiveryInstaller:
         base_livery: str = DEFAULT_BASE_LIVERY,
         custom_preview_image: Optional[Image.Image] = None,
         extra_textures: Optional[Dict[str, Image.Image]] = None,
+        keep_existing: Optional[Dict[str, str]] = None,
+        body_alpha: Optional[Image.Image] = None,
+        remove_textures: Optional[Iterable[str]] = None,
+        skin_folder: Optional[str] = None,
+        report: Optional[dict] = None,
+        finish_textures: Optional[Dict[str, Image.Image]] = None,
     ) -> Tuple[Path, Optional[Path]]:
         """
         Full installation:
-        1. Builds body.dds (alpha finish, 4K, DXT5+mips), preview.dds (2048x600) and any extra
+        1. Builds body.dds (alpha finish, 4K, DXT5+mips), preview.dds (2048x768) and any extra
            textures such as wheel rims (see build_livery_assets).
         2. Creates a timestamped backup of the car XML.
         3. Surgically inserts/updates the LIVERY_OVERRIDE (creating the XML from _dist.xml if needed).
+
+        Editing an installed livery (all optional):
+          keep_existing   {asset: relative path} - files the user didn't change. They are NOT rebuilt or
+                          re-compressed; the XML keeps pointing at them ('BODY', 'PREVIEW', 'WHEELDIFF', ...).
+          body_alpha      original BODY, whose alpha (paint fx mask) is kept when the body is rebuilt.
+          remove_textures texture names to drop from the XML block (e.g. rims the user cleared).
+          skin_folder     sub-folder (relative to the car folder) to write rebuilt files into - normally the
+                          livery's own folder, see reusable_folder(). Default: <team>_<driver>_<id>.
+          report          if given, filled with {"built": [...], "kept": [...], "removed": [...]}.
+        finish_textures   {'SPEC': img, 'FRESNEL': img} for chrome liveries (see build_livery_assets).
 
         Returns: (installed_dir_path, backup_path_or_none)
         """
         car_dir = LiveryInstaller.get_overrides_path() / car_folder_name
         car_dir.mkdir(parents=True, exist_ok=True)
+        keep = {k.upper(): v for k, v in (keep_existing or {}).items() if v}
 
-        team_slug = slugify(f"{team_name}_{driver}_{livery_id}")
-        target_skin_dir = car_dir / team_slug
+        folder = skin_folder or slugify(f"{team_name}_{driver}_{livery_id}")
+        if skin_folder:
+            # never overwrite a file we're keeping for a different asset (e.g. someone's BODY named preview.dds)
+            to_build = {"BODY", "PREVIEW", *[n.upper() for n, img in (extra_textures or {}).items() if img is not None],
+                        *[n.upper() for n, img in (finish_textures or {}).items() if img is not None]}
+            to_build -= set(keep)
+            kept_lower = {v.replace("/", "\\").lstrip("\\").lower() for v in keep.values()}
+            for name in to_build:
+                fname = "preview" if name == "PREVIEW" else                     {**TEXTURE_SPECS, **FINISH_TEXTURE_SPECS}.get(name, {}).get("file")
+                if fname and f"{folder}\\{fname}.dds".lower() in kept_lower:
+                    folder = slugify(f"{team_name}_{driver}_{livery_id}")
+                    break
+        target_skin_dir = car_dir / Path(*folder.split("\\"))
 
         built = LiveryInstaller.build_livery_assets(
             skin_dir=target_skin_dir,
@@ -276,27 +413,40 @@ class LiveryInstaller:
             finish_type=finish_type,
             custom_preview_image=custom_preview_image,
             extra_textures=extra_textures,
+            skip=keep.keys(),
+            body_alpha=body_alpha,
+            finish_textures=finish_textures,
         )
 
         xml_path = LiveryInstaller.get_car_xml_path(car_folder_name)
         backup_path = LiveryInstaller.create_backup(xml_path)
 
-        extra_rel = {
-            name: f"{team_slug}\\{path.name}"
-            for name, path in built.items()
-            if name not in ("BODY", "PREVIEW")
-        }
+        rel = {name: f"{folder}\\{path.name}" for name, path in built.items()}
+        for name, path in keep.items():
+            rel.setdefault(name, path)
+        extra_rel = {name: p for name, p in rel.items() if name not in ("BODY", "PREVIEW")}
+        remove_set = {n.upper() for n in (remove_textures or ())}
+        if LiveryInstaller.stale_paint_entry(xml_path, livery_id):
+            remove_set.add("PAINT")   # left by an earlier build - it breaks the Matte base from a distance
+        removed = sorted(remove_set - set(extra_rel))
         display_title = f"{team_name} #{livery_id}" if str(livery_id) not in team_name else team_name
 
         XMLManager.upsert_livery(
             xml_path=xml_path,
             livery_id=livery_id,
             team_name=display_title,
-            rel_body_path=f"{team_slug}\\body.dds",
-            rel_preview_path=f"{team_slug}\\preview.dds",
+            rel_body_path=rel["BODY"],
+            rel_preview_path=rel["PREVIEW"],
             base_livery=base_livery,
             extra_textures=extra_rel,
+            remove_textures=removed,
         )
+
+        if report is not None:
+            report["built"] = sorted(built)
+            report["kept"] = sorted(n for n in keep if n not in built)
+            report["removed"] = removed
+            report["folder"] = folder
 
         return target_skin_dir, backup_path
 
@@ -342,5 +492,6 @@ class LiveryInstaller:
             finish_type=effective_finish,
             base_livery=base_livery,
             custom_preview_image=custom_preview_image,
+            remove_textures=("SPEC", "FRESNEL"),  # a new body: chrome maps left in the slot would no longer match
         )
 

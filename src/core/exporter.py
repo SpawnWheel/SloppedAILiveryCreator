@@ -27,6 +27,7 @@ class LiveryExporter:
         base_livery: str = "Default",
         custom_preview_image: Optional[Image.Image] = None,
         extra_textures: Optional[Dict[str, Image.Image]] = None,
+        finish_textures: Optional[Dict[str, Image.Image]] = None,
     ) -> Path:
         """
         Creates a distributable ZIP: body/preview (+ wheel) DDS files, the car XML override and a README.
@@ -48,6 +49,7 @@ class LiveryExporter:
                 finish_type=finish_type,
                 custom_preview_image=custom_preview_image,
                 extra_textures=extra_textures,
+                finish_textures=finish_textures,
             )
 
             xml_file = tmp_path / f"{car_folder_name}.xml"
@@ -71,6 +73,8 @@ class LiveryExporter:
             wheels_line = ""
             if any(n.startswith("WHEEL") for n in built):
                 wheels_line = "Includes custom wheel rim textures.\n"
+            if "FRESNEL" in built:
+                wheels_line += "Includes chrome maps (SPEC + FRESNEL).\n"
 
             readme_text = (
                 f"Automobilista 2 Custom Livery: {team_name} #{livery_id}\n"

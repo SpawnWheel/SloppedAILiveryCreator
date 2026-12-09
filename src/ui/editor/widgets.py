@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import weakref
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QMouseEvent, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
+    QCompleter,
+    QFileDialog,
+    QFontComboBox,
+    QMenu,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -20,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.ui.editor import icons
+from src.ui.editor import fonts, icons
 
 
 class ColorSwatch(QPushButton):
@@ -352,3 +358,137 @@ class CanvasHost(QWidget):
     def resizeEvent(self, e) -> None:
         self.relayout()
         super().resizeEvent(e)
+
+
+class FontPicker(QWidget):
+    """Font family (every installed font, searchable) + that family's styles (Light, Black, Condensed ...) +
+    a ⋯ menu to pick up newly installed fonts or load fonts from a folder / file."""
+
+    changed = Signal(str, str)  # family, style
+    message = Signal(str)
+
+    _instances: "weakref.WeakSet[FontPicker]" = weakref.WeakSet()
+
+    def __init__(self, parent: Optional[QWidget] = None, family_width: int = 0):
+        super().__init__(parent)
+        FontPicker._instances.add(self)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
+
+        self.cmb_family = QFontComboBox()
+        self.cmb_family.setMaxVisibleItems(22)
+        self.cmb_family.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_family.setMinimumContentsLength(10)
+        self.cmb_family.setToolTip("Font - every font installed on this PC. Type part of a name to search.")
+        comp = self.cmb_family.completer()
+        if comp is not None:
+            comp.setFilterMode(Qt.MatchFlag.MatchContains)
+            comp.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+            comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        if family_width:
+            self.cmb_family.setFixedWidth(family_width)
+        self.cmb_family.currentFontChanged.connect(self._on_family)
+        lay.addWidget(self.cmb_family, 1)
+
+        self.cmb_style = QComboBox()
+        self.cmb_style.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_style.setMinimumContentsLength(7)
+        self.cmb_style.setToolTip("Style / weight of this font (Regular, Bold, Black, Condensed ...)")
+        self.cmb_style.activated.connect(self._on_style)
+        lay.addWidget(self.cmb_style)
+
+        self.btn_more = QToolButton()
+        self.btn_more.setText("⋯")
+        self.btn_more.setToolTip("More fonts…")
+        self.btn_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        m = QMenu(self.btn_more)
+        m.addAction("Refresh installed fonts", self._refresh)
+        m.addAction("Load fonts from a folder…", self._load_folder)
+        m.addAction("Load font files…", self._load_files)
+        self.btn_more.setMenu(m)
+        lay.addWidget(self.btn_more)
+
+        self._family = ""
+        self._style = ""
+
+    # ---------------------------------------------------------------- state
+    def family(self) -> str:
+        return self._family
+
+    def style_name(self) -> str:
+        return self._style
+
+    def set_font(self, family: str, style: str = "", bold: bool = False, italic: bool = False) -> None:
+        """Shows a font without emitting changed."""
+        self.cmb_family.blockSignals(True)
+        self.cmb_family.setCurrentFont(QFont(family))
+        self.cmb_family.blockSignals(False)
+        self._family = family
+        if not style or style not in fonts.styles(family):
+            style = fonts.best_style(family, bold, italic, style)
+        self._fill_styles(family, style)
+
+    def _fill_styles(self, family: str, style: str) -> None:
+        self.cmb_style.blockSignals(True)
+        self.cmb_style.clear()
+        st = fonts.styles(family)
+        self.cmb_style.addItems(st or ["Regular"])
+        i = self.cmb_style.findText(style)
+        self.cmb_style.setCurrentIndex(max(0, i))
+        self.cmb_style.setEnabled(len(st) > 1)
+        self.cmb_style.blockSignals(False)
+        self._style = self.cmb_style.currentText() if st else ""
+
+    def _on_family(self, f: QFont) -> None:
+        fam = f.family()
+        if not fam or fam == self._family:
+            return
+        bold, italic = fonts.style_flags(self._family, self._style) if self._style else (False, False)
+        self._family = fam
+        self._fill_styles(fam, fonts.best_style(fam, bold, italic, self._style))
+        self.changed.emit(self._family, self._style)
+
+    def _on_style(self, _i: int) -> None:
+        st = self.cmb_style.currentText()
+        if st and st != self._style:
+            self._style = st
+            self.changed.emit(self._family, self._style)
+
+    # ---------------------------------------------------------------- loading
+    @classmethod
+    def reload_all(cls) -> None:
+        for w in list(cls._instances):
+            w._reload_list()
+
+    def _reload_list(self) -> None:
+        fam, st = self._family, self._style
+        self.cmb_family.blockSignals(True)
+        self.cmb_family.setFontFilters(self.cmb_family.fontFilters())  # rebuilds the family list
+        self.cmb_family.blockSignals(False)
+        self.set_font(fam, st)
+
+    def _report(self, fams: List[str], what: str) -> None:
+        FontPicker.reload_all()
+        if fams:
+            shown = ", ".join(fams[:6]) + (f" and {len(fams) - 6} more" if len(fams) > 6 else "")
+            self.message.emit(f"Added {len(fams)} font{'s' if len(fams) != 1 else ''}: {shown}")
+        else:
+            self.message.emit(f"No new fonts found {what}.")
+
+    def _refresh(self) -> None:
+        self._report(fonts.refresh_installed(), "- everything installed is already listed")
+
+    def _load_folder(self) -> None:
+        d = QFileDialog.getExistingDirectory(self, "Folder with font files (.ttf / .otf)")
+        if d:
+            self._report(fonts.add_folder(d), "in that folder")
+
+    def _load_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(self, "Load fonts", "", "Fonts (*.ttf *.otf *.ttc *.otc)")
+        if files:
+            fams = fonts.add_files(files)
+            self._report(fams, "in those files")
+            if fams and fams[0] != self._family:
+                self.set_font(fams[0])
+                self.changed.emit(self._family, self._style)

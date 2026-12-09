@@ -106,6 +106,10 @@ class DDSConverter:
 
             if generate_mipmaps:
                 cmd.extend(["-m", "0"])  # Full mipmap chain
+                # Filter alpha separately from colour. By default texconv weights colour by alpha when building
+                # mips, so alpha-0 pixels (the BODY paint-fx mask: Matte / Metallic = 0) turned every mip below
+                # full size BLACK - the livery looked right up close and went black with speckles further away.
+                cmd.append("-sepalpha")
             else:
                 cmd.extend(["-m", "1"])  # 1 level (no extra mipmaps)
 

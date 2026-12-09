@@ -52,8 +52,8 @@ def _slug(text: str, fallback: str = "ref") -> str:
 def build_pack_prompt(user_prompt: str, system_instruction: str, has_template: bool,
                       n_refs: int, aspect_ratio: str = "1:1", prep=None) -> str:
     """Merges system rules + user prompt + the rules the app normally appends into one pasteable prompt."""
-    from src.core.ai_engine import (FLAT_COLOUR_RULES, LAYOUT_LOCK_RULES, OPEN_HOLES_RULES, ORIENTATION_RULES,
-                                    SYMMETRY_RULES, template_block)
+    from src.core.ai_engine import (LAYOUT_LOCK_RULES, OPEN_HOLES_RULES, ORIENTATION_RULES, missing_rules,
+                                    template_block)
 
     attach = []
     if has_template:
@@ -76,16 +76,12 @@ def build_pack_prompt(user_prompt: str, system_instruction: str, has_template: b
     ]
     if has_template and "HOW TO READ IMAGE 1" not in (user_prompt or ""):
         parts += ["", template_block(prep)]
-    if has_template and "GEOMETRY LOCK" not in (user_prompt or ""):
-        parts += ["", LAYOUT_LOCK_RULES]
-    if has_template and "ARTWORK ORIENTATION (" not in (user_prompt or ""):
-        parts += ["", ORIENTATION_RULES]
-    if has_template and "OPEN HOLES / CUT-OUTS" not in (user_prompt or ""):
-        parts += ["", OPEN_HOLES_RULES]
-    if "LEFT/RIGHT SYMMETRY (" not in (user_prompt or ""):
-        parts += ["", SYMMETRY_RULES]
-    if "NO BAKED LIGHTING" not in (user_prompt or ""):
-        parts += ["", FLAT_COLOUR_RULES]
+    # rules normally live in the system instruction (merged in above); add any a custom prompt dropped
+    extra = missing_rules(system_instruction, user_prompt)
+    if not has_template:
+        extra = [r for r in extra if r not in (LAYOUT_LOCK_RULES, ORIENTATION_RULES, OPEN_HOLES_RULES)]
+    if extra:
+        parts += [""] + extra
     return "\n".join(p for p in parts if p is not None).strip() + "\n"
 
 
@@ -159,15 +155,13 @@ def normalize_external_result(img: Image.Image, info: Optional[dict],
                               target_resolution: int = 4096) -> Image.Image:
     """
     Turns an image downloaded from an external AI into a texture sheet: crops off the padding the pack
-    added (if any) and scales to the template's proportions at `target_resolution` on the long side.
+    added (if any) and scales to the template's proportions at `target_resolution` on the SHORT side
+    (template_fit.sheet_size - the game texture is square, so nothing gets stretched up on install).
     """
     img = img.convert("RGBA")
     if info and info.get("content_box") and info.get("original_size"):
         w, h = info["original_size"]
-        if w >= h:
-            out_size = (target_resolution, max(1, round(target_resolution * h / w)))
-        else:
-            out_size = (max(1, round(target_resolution * w / h)), target_resolution)
+        out_size = template_fit.sheet_size((w, h), target_resolution)
         prep = template_fit.PreparedTemplate(
             image=img, aspect_ratio=info.get("aspect_ratio", "1:1"),
             content_box=tuple(info["content_box"]), original_size=(w, h),

@@ -106,7 +106,9 @@ class TemplateLoader:
                     continue
                 xx, xy = layer.transform[0], layer.transform[1]
                 rot = math.degrees(math.atan2(xy, xx)) % 360
-                markers.append((text, tuple(layer.bbox), rot))
+                parent = getattr(layer, "parent", None)
+                group = getattr(parent, "name", "") if parent is not None and parent is not psd else ""
+                markers.append((text, tuple(layer.bbox), rot, (group or "").strip()[:24]))
         except Exception as e:  # never fail a template load over this
             print(f"[TemplateLoader] Could not read PSD text layers: {e}")
         if markers:

@@ -88,7 +88,7 @@ class PromptEditorDialog(QDialog):
         roles_str = ", ".join(ref_roles) if ref_roles else "None"
         ref_info = f"🖼 <b>Reference Images ({ref_count}):</b> {roles_str}"
 
-        model_info = "⚡ <b>Target Model:</b> gemini-3.1-flash-image (Output: 4096×4096 px 4K, 1:1 Aspect Ratio)"
+        model_info = "⚡ <b>Target Model:</b> gemini-nano-banana-2.1 (Nano Banana 2.1 · thinking high · Google Web + Image Search · 4K, 1:1)"
 
         for line in [wf_info, ref_info, model_info]:
             lbl = QLabel(line)

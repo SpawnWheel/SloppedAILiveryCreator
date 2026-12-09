@@ -114,9 +114,9 @@ QFrame#EmptyState {{ background: rgba(32, 33, 36, 235); border: 1px solid #3a3d4
 MAIN_TABS_QSS = f"""
 QTabWidget#MainTabs::pane {{ border: none; border-top: 1px solid {BORDER}; top: -1px; background: {BG}; }}
 QTabWidget#MainTabs > QTabBar {{ background: {HEADER}; }}
-QTabWidget#MainTabs > QTabBar::tab {{ background: {HEADER}; color: {TEXT_DIM}; padding: 8px 20px 7px 20px;
+QTabWidget#MainTabs > QTabBar::tab {{ background: {HEADER}; color: {TEXT_DIM}; padding: 8px 16px 7px 16px;
     border: none; border-right: 1px solid {BORDER}; border-top: 2px solid transparent;
-    font-size: 12px; font-weight: bold; min-width: 120px; }}
+    font-size: 12px; font-weight: bold; min-width: 110px; }}
 QTabWidget#MainTabs > QTabBar::tab:selected {{ background: {BG}; color: #ffffff; border-top: 2px solid {ACCENT}; }}
 QTabWidget#MainTabs > QTabBar::tab:hover:!selected {{ color: {TEXT}; background: #2a2c30; }}
 """

@@ -1,5 +1,5 @@
 """
-In-Game UI Menu Preview Widget (AMS2 PREVIEWIMAGE, 2048x600 px).
+In-Game UI Menu Preview Widget (AMS2 PREVIEWIMAGE, 2048x768 px, transparent background allowed).
 Displays either auto-generated flatpack thumbnail or user-uploaded custom preview image.
 """
 
@@ -21,12 +21,13 @@ from PySide6.QtWidgets import (
 
 from src.core.dds_converter import DDSConverter
 from src.core.image_processor import ImageProcessor
-from src.utils.constants import SUPPORTED_IMAGE_EXTS
+from src.utils.constants import PREVIEW_HEIGHT, PREVIEW_WIDTH, SUPPORTED_IMAGE_EXTS
 
 
 class PreviewThumbnailBox(QFrame):
     """
-    Widget allowing user to preview and upload a custom 2048x600 UI menu preview image,
+    Widget allowing user to preview and upload a custom 2048x768 UI menu preview image
+    (or build one from an in-game screenshot),
     or default to auto-generating it from the livery texture.
     """
 
@@ -58,9 +59,9 @@ class PreviewThumbnailBox(QFrame):
         layout.setContentsMargins(6, 4, 6, 4)
         layout.setSpacing(10)
 
-        # 1. Preview display label (scaled-down 2048x600 preview)
+        # 1. Preview display label (scaled-down preview, same 8:3 aspect as in game)
         self.thumb_label = QLabel()
-        self.thumb_label.setFixedSize(168, 49)  # 2048x600 aspect ratio (~3.4:1)
+        self.thumb_label.setFixedSize(168, round(168 * PREVIEW_HEIGHT / PREVIEW_WIDTH))
         self.thumb_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb_label.setStyleSheet(
             """
@@ -78,7 +79,7 @@ class PreviewThumbnailBox(QFrame):
         info_col.setSpacing(2)
         info_col.setContentsMargins(0, 0, 0, 0)
 
-        self.title_label = QLabel("In-Game Menu Preview (2048×600):")
+        self.title_label = QLabel(f"In-Game Menu Preview ({PREVIEW_WIDTH}×{PREVIEW_HEIGHT}):")
         self.title_label.setStyleSheet("color: #b0b0b0; font-size: 11px; font-weight: bold;")
         info_col.addWidget(self.title_label)
 
@@ -99,9 +100,38 @@ class PreviewThumbnailBox(QFrame):
         btn_col = QHBoxLayout()
         btn_col.setSpacing(6)
 
+        self.btn_from_shot = QPushButton("✨ From Screenshot...")
+        self.btn_from_shot.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_from_shot.setToolTip(
+            "Build the preview from an AMS2 screenshot of this livery: the car is found, cut out,\n"
+            f"levelled and placed on a transparent {PREVIEW_WIDTH}x{PREVIEW_HEIGHT} canvas (AI-assisted)."
+        )
+        self.btn_from_shot.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #2f3b2c;
+                border: 1px solid #4b6b3f;
+                border-radius: 4px;
+                color: #a5d6a7;
+                padding: 4px 8px;
+                font-size: 11px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: #3d5236;
+                color: #ffffff;
+            }
+            """
+        )
+        self.btn_from_shot.clicked.connect(lambda: self.open_screenshot_dialog())
+        btn_col.addWidget(self.btn_from_shot)
+
         self.btn_upload = QPushButton("📁 Upload...")
         self.btn_upload.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_upload.setToolTip("Upload custom 3D showroom screenshot, photo, or banner for the in-game menu")
+        self.btn_upload.setToolTip(
+            f"Use an image as-is for the in-game menu (centre-cropped to {PREVIEW_WIDTH}x{PREVIEW_HEIGHT}, never stretched).\n"
+            "Use 'From Screenshot' to cut the car out of a game screenshot instead."
+        )
         self.btn_upload.setStyleSheet(
             """
             QPushButton {
@@ -168,12 +198,21 @@ class PreviewThumbnailBox(QFrame):
         return self._custom_preview
 
     def get_effective_preview_thumbnail(self) -> Optional[Image.Image]:
-        """Returns the full-size (2048x600) preview image ready for DDS compression."""
+        """Returns the full-size (PREVIEW_WIDTH x PREVIEW_HEIGHT) preview image ready for DDS compression."""
         if self._custom_preview is not None:
             return ImageProcessor.generate_preview_thumbnail(self._custom_preview)
         elif self._current_texture is not None:
-            return ImageProcessor.generate_preview_thumbnail(self._current_texture)
+            # body alpha = gloss mask, not transparency
+            return ImageProcessor.generate_preview_thumbnail(self._current_texture.convert("RGB"))
         return None
+
+    def open_screenshot_dialog(self, screenshot_path: Optional[Path] = None) -> None:
+        """Opens the 'Preview from Screenshot' tool; its result becomes the custom preview."""
+        from src.ui.preview_screenshot_dialog import PreviewFromScreenshotDialog
+
+        dlg = PreviewFromScreenshotDialog(self.window(), screenshot_path=screenshot_path)
+        if dlg.exec() and dlg.result_image is not None:
+            self.set_custom_preview(dlg.result_image)
 
     def _choose_custom_file(self) -> None:
         filter_str = "Image Files (*.png *.jpg *.jpeg *.bmp *.dds *.webp);;All Files (*.*)"
@@ -197,12 +236,17 @@ class PreviewThumbnailBox(QFrame):
 
     def _update_display(self) -> None:
         src = self._custom_preview if self._custom_preview is not None else self._current_texture
-        thumb = ImageProcessor.generate_preview_thumbnail(src, 336, 98) if src is not None else None
+        if src is not None and src is self._current_texture:
+            src = src.convert("RGB")  # body alpha is the gloss mask, not transparency
+        thumb = (
+            ImageProcessor.generate_preview_thumbnail(src, 336, round(336 * PREVIEW_HEIGHT / PREVIEW_WIDTH))
+            if src is not None else None
+        )
         if thumb is not None:
             self.thumb_label.setStyleSheet(
                 "QLabel { background-color: #121418; border: 1px solid #3c404b; border-radius: 4px; }"
             )
-            rgb = thumb.convert("RGB")
+            rgb = ImageProcessor.flatten_on(thumb, (18, 20, 24)).convert("RGB")
             data = rgb.tobytes("raw", "RGB")
             qimg = QImage(data, rgb.width, rgb.height, QImage.Format.Format_RGB888)
             pix = QPixmap.fromImage(qimg).scaled(

@@ -46,6 +46,7 @@ class DeploymentPanel(QGroupBox):
         layout.setContentsMargins(10, 14, 10, 10)
 
         form_layout = QFormLayout()
+        self._form = form_layout
         form_layout.setSpacing(8)
         form_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -129,8 +130,11 @@ class DeploymentPanel(QGroupBox):
         self.combo_base.setToolTip(
             "The stock AMS2 livery your design is built on (listed in the car's _dist.xml).\n"
             "  • Every texture you don't replace - rims, tyres, windows, some carbon parts - comes from it.\n"
-            "  • It sets the paint SHADER: a 'Matte', 'Chrome' or 'Metallic' base gives that paint type.\n\n"
-            "The Gloss setting next to the preview is separate: it controls how strongly this base\n"
+            "  • It sets the paint SHADER: 'Matte' or a '...Metallic' base gives the whole car that finish\n"
+            "    (the metallic colour comes from the base itself). Layers set to Sticker stay glossy.\n"
+            "  • Chrome: use the 'Chrome' base (AMS2 ignores chrome maps on the others). Which areas are chrome\n"
+            "    comes from Paint Editor layers set to Chrome - the app offers to switch when you install.\n\n"
+            "The Gloss Level setting below works with it: it controls how strongly this base\n"
             "paint's shine shows on your design (alpha channel). 'Default' is the car's normal gloss paint."
         )
         self.combo_base.setStyleSheet(self.combo_car.styleSheet())
@@ -272,6 +276,17 @@ class DeploymentPanel(QGroupBox):
         self.combo_base.blockSignals(False)
         self.profileChanged.emit(self.profile)
 
+    def add_finish_row(self, combo: QWidget, hint: Optional[QWidget] = None) -> None:
+        """Puts the Gloss Level control right under Base Livery - together they decide the in-game paint finish."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(combo)
+        if hint is not None:
+            row.addWidget(hint)
+        row.addStretch()
+        base_row = self._form.getWidgetPosition(self.combo_base)[0]
+        self._form.insertRow(base_row + 1, "Gloss Level:", row)
+
     def get_base_livery(self) -> str:
         return self.combo_base.currentText().strip() or (
             self.profile.default_base_livery if self.profile else "Default"
@@ -305,7 +320,7 @@ class DeploymentPanel(QGroupBox):
         if collision:
             occ_name = collision.get("name", "Unknown Team")
             self.collision_badge.setText(
-                f"⚠️ Slot #{livery_id} is currently used by '{occ_name}' — will be safely replaced"
+                f"⚠️ Slot #{livery_id} already has '{occ_name}' - installing replaces it (you'll be asked first)"
             )
             self.collision_badge.setStyleSheet(
                 """

@@ -23,6 +23,7 @@ from src.ui.editor.layers import (
     paint_exact,
     rasterize_item,
 )
+from src.ui.editor.layers import is_sticker
 from src.ui.editor.masks import blend_masked, combine, rect_slices
 from src.ui.editor.selection import PanelMap, PanelWorker, Selection
 from src.ui.editor.undo import UndoCommand, UndoStack
@@ -267,7 +268,8 @@ class EditorDocument(QObject):
     def add_layer(self, layer: Layer, index: Optional[int] = None, label: str = "Add layer") -> None:
         if index is None:
             index = self.active_index + 1 if self.active_index >= 0 else len(self.layers)
-        index = max(0, min(index, len(self.layers)))
+        lo, hi = self.group_range(is_sticker(layer))
+        index = max(lo, min(index, hi))
         prev_active = self.active_index
 
         def redo():
@@ -301,10 +303,13 @@ class EditorDocument(QObject):
         redo()
         self.undo.push(UndoCommand("Delete layer", undo, redo, _img_bytes(getattr(layer, "image", None))))
 
-    def move_layer(self, index: int, delta: int) -> None:
+    def move_layer(self, index: int, delta: int) -> bool:
+        """Up / down within its group. False at the divider (use set_layer_finish to change group)."""
         new = index + delta
         if not (0 <= index < len(self.layers)) or not (0 <= new < len(self.layers)):
-            return
+            return False
+        if is_sticker(self.layers[index]) != is_sticker(self.layers[new]):
+            return False
 
         def swap(a, b):
             self.layers[a], self.layers[b] = self.layers[b], self.layers[a]
@@ -313,6 +318,7 @@ class EditorDocument(QObject):
 
         swap(index, new)
         self.undo.push(UndoCommand("Move layer", lambda: swap(new, index), lambda: swap(index, new)))
+        return True
 
     def reorder_layer(self, src: int, dst: int) -> None:
         """Drag & drop in the layers panel (one undo step)."""
@@ -358,6 +364,7 @@ class EditorDocument(QObject):
         p.drawImage(r.topLeft(), crop)
         p.end()
         new = RasterLayer(f"{layer.name} ({'cut' if cut else 'copy'})", piece)
+        new.finish = layer.finish  # stays in the same group (sticker / base paint)
         if cut and not layer.locked:
             before = layer.image.copy(r)
             p = QPainter(layer.image)
@@ -393,7 +400,7 @@ class EditorDocument(QObject):
         upper, lower = self.layers[index], self.layers[index - 1]
         lower_r = RasterLayer(lower.name, bake_layer(lower, self.width, self.height))
         props = lower.props()
-        lower_r.set_props({k: props[k] for k in ("name", "visible", "opacity", "blend", "locked")})
+        lower_r.set_props({k: props[k] for k in ("name", "visible", "opacity", "blend", "locked", "finish")})
         p = QPainter(lower_r.image)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -413,6 +420,150 @@ class EditorDocument(QObject):
 
         redo()
         self.undo.push(UndoCommand("Merge down", undo, redo, _img_bytes(lower_r.image)))
+
+    # ------------------------------------------------------------------ BASE PAINT / STICKERS groups
+    @staticmethod
+    def normalize_groups(layers: List[Layer]) -> None:
+        """
+        Stickers must sit above every base layer. Older projects can have a decal below a paint layer: rather
+        than re-stacking (which would change how it looks), such decals become base paint.
+        """
+        top_base = max((i for i, l in enumerate(layers) if not is_sticker(l)), default=-1)
+        for l in layers[:top_base]:
+            if is_sticker(l):
+                l.finish = "Paint"
+
+    def base_count(self) -> int:
+        return sum(1 for l in self.layers if not is_sticker(l))
+
+    def group_range(self, sticker: bool):
+        """(lowest, highest) insertion index for a new layer of that group."""
+        n_base = self.base_count()
+        return (n_base, len(self.layers)) if sticker else (0, n_base)
+
+    def rearrange(self, order: List[Layer], finishes: Dict[str, str], active_layer: Optional[Layer] = None,
+                  label: str = "Reorder layers") -> None:
+        """New stacking order + finish changes (layer uid -> finish) as one undo step (layers-panel drag & drop)."""
+        before_order = list(self.layers)
+        before_fin = {l.uid: l.finish for l in self.layers}
+        after_order = list(order)
+        after_fin = dict(before_fin, **finishes)
+        before_active = self.active
+        target = active_layer if active_layer is not None else before_active
+
+        def put(lst, fin, act):
+            for l in lst:
+                l.finish = fin.get(l.uid, l.finish)
+            self.layers = list(lst)
+            self.active_index = self.layers.index(act) if act in self.layers else len(self.layers) - 1
+            self._structure_changed()
+
+        put(after_order, after_fin, target)
+        self.undo.push(UndoCommand(label, lambda: put(before_order, before_fin, before_active),
+                                   lambda: put(after_order, after_fin, target)))
+
+    def set_layer_finish(self, layer: Layer, finish: str) -> None:
+        """Changes a layer's finish; crossing between BASE PAINT and STICKERS moves it to the divider."""
+        if layer not in self.layers or layer.finish == finish:
+            return
+        to_sticker = finish == "Sticker"
+        if to_sticker == is_sticker(layer):
+            before = layer.props()
+            self.set_layer_props(layer, before, dict(before, finish=finish), "Layer finish")
+            return
+        order = [l for l in self.layers if l is not layer]
+        n_base = sum(1 for l in order if not is_sticker(l))
+        # becoming a sticker: bottom of the stickers (just above the paint); becoming paint: top of the base
+        order.insert(n_base, layer)
+        self.rearrange(order, {layer.uid: finish}, layer,
+                       "Move to stickers" if to_sticker else "Move to base paint")
+
+    def chrome_fill(self, mask: np.ndarray, tint: QColor, label: str = "Chrome fill",
+                    cut_from: Optional[RasterLayer] = None) -> Optional[Dict]:
+        """
+        Makes the `mask` area chrome, as one undo step:
+          - paints it with `tint` on the Chrome layer at the top of BASE PAINT (re-used, or made if there is none),
+            so no paint layer can cover it and the chrome colour tints the chrome in game;
+          - `cut_from`: a sticker paint layer whose own pixels were clicked (e.g. the white of a split livery) - the
+            area is cut out of it so the chrome shows through. Every other sticker is left alone and simply sits on
+            top of the chrome, so it can still be moved without leaving a hole.
+        Returns {"layer", "created", "cut": [layer names], "pixels"} or None when the mask is empty.
+        """
+        from src.core.fill import mask_bbox
+        from src.ui.editor.masks import qimage_alpha
+        from src.ui.qt_image import numpy_rgba_to_qimage
+
+        bb = mask_bbox(mask)
+        if bb is None:
+            return None
+        bx, by, bw, bh = bb
+        rect = QRect(bx, by, bw, bh)
+        sub = mask[by:by + bh, bx:bx + bw]
+        rgba = np.zeros((bh, bw, 4), np.uint8)
+        rgba[..., 0], rgba[..., 1], rgba[..., 2] = tint.red(), tint.green(), tint.blue()
+        rgba[..., 3] = sub.astype(np.uint8) * 255
+        area_img = numpy_rgba_to_qimage(rgba)
+
+        n_base = self.base_count()
+        top = self.layers[n_base - 1] if n_base else None
+        if isinstance(top, RasterLayer) and top.finish == "Chrome" and top.visible and not top.locked:
+            chrome, index, created = top, n_base - 1, False
+        else:
+            chrome = RasterLayer("Chrome", new_image(self.width, self.height))
+            chrome.finish = "Chrome"
+            index, created = n_base, True
+
+        edits = []   # (layer, before, after) crops of `rect`
+        before = chrome.image.copy(rect)
+        p = QPainter(chrome.image)
+        p.drawImage(rect.topLeft(), area_img)
+        p.end()
+        edits.append((chrome, before, chrome.image.copy(rect)))
+        cut = []
+        for layer in self.layers[n_base:]:
+            if layer is not cut_from or not isinstance(layer, RasterLayer) or layer.locked:
+                continue
+            before = layer.image.copy(rect)
+            if not (qimage_alpha(before)[sub] > 0).any():
+                continue
+            p = QPainter(layer.image)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            p.drawImage(rect.topLeft(), area_img)
+            p.end()
+            edits.append((layer, before, layer.image.copy(rect)))
+            cut.append(layer.name)
+
+        active = self.active
+
+        def put(after: bool):
+            for layer, b, a in edits:
+                p = QPainter(layer.image)
+                p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                p.drawImage(rect.topLeft(), a if after else b)
+                p.end()
+
+        def place(after: bool):
+            if created:
+                if after and chrome not in self.layers:
+                    self.layers.insert(index, chrome)
+                elif not after and chrome in self.layers:
+                    self.layers.remove(chrome)
+            i = self.index_of(active) if active is not None else -1
+            self.active_index = i if i >= 0 else min(index, len(self.layers) - 1)
+            self._structure_changed()
+
+        def redo():
+            put(True)
+            place(True)
+
+        def undo():
+            put(False)
+            place(False)
+
+        place(True)   # the pixels are already painted
+        cost = sum(_img_bytes(b) + _img_bytes(a) for _l, b, a in edits)
+        self.undo.push(UndoCommand(label, undo, redo, cost))
+        return {"layer": chrome, "created": created, "cut": cut, "pixels": int(sub.sum())}
 
     def set_layer_props(self, layer: Layer, before: Dict, after: Dict, label: str = "Layer properties") -> None:
         """Pushes an already-applied property change (use for sliders: capture before on press)."""
@@ -485,6 +636,7 @@ class EditorDocument(QObject):
         self.undo.push(UndoCommand("Transform", lambda: apply(before), lambda: apply(after)))
 
     def replace_all(self, layers: List[Layer], active: int = -1) -> None:
+        self.normalize_groups(layers)
         self.layers = layers
         self.active_index = active if active >= 0 else len(layers) - 1
         self.undo.clear()

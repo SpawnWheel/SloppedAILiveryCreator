@@ -7,6 +7,8 @@ import os
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+import numpy as np
 from PIL import Image
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -14,6 +16,7 @@ from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QCompleter,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -35,7 +38,10 @@ from PySide6.QtWidgets import (
 from src.core.ai_engine import AIEngine
 from src.core.config import config
 from src.core.exporter import LiveryExporter
+from src.core.image_processor import ImageProcessor
 from src.core.installer import LiveryInstaller
+from src.core.livery_edit import LoadedLivery, opaque_body
+from src.core.xml_manager import XMLManager
 from src.ui.actions_panel import ActionsPanel, BackupRestoreDialog
 from src.ui.deployment_panel import DeploymentPanel
 from src.ui.editor.livery_editor import LiveryPaintEditor, PaintEditorWidget
@@ -46,6 +52,7 @@ from src.ui.qt_image import pil_to_qpixmap
 from src.ui.prompt_dialog import PromptEditorDialog
 from src.ui.prompt_pack_dialog import PromptPackDialog, copy_pack_to_clipboard
 from src.ui.reference_panel import ReferencePanel
+from src.ui.template_notes_panel import TemplateNotesPanel
 from src.ui.widgets.status_bar import CustomStatusBar
 from src.ui.wheels_panel import WheelsPanel
 from src.ui.wireframe_panel import WireframePanel
@@ -197,20 +204,63 @@ class GenerationWorker(QThread):
 
 def fit_to_template(img: Image.Image, wireframe: Optional[Image.Image],
                     previous: Optional[Image.Image] = None):
-    """Applies the 'Lock to template' post-processing (auto-align + clip to UV islands) if enabled."""
+    """Applies the 'Lock to template' post-processing (auto-align + clip to UV islands) if enabled.
+    Panel-edge padding is NOT done here - it only matters to the game, so it is added when installing / exporting
+    (pad_for_game) and the versions you look at and edit keep clean panel edges."""
+    from src.core.template_fit import sheet_size
+
+    # Final size: the template's working sheet (short side 4096 - see sheet_size), so generations and refinements
+    # (which come back square from the model) all match. Without a template: the version being refined.
+    target = sheet_size(wireframe.size) if wireframe is not None else (previous.size if previous else img.size)
     if not config.get("lock_to_template", True) or (wireframe is None and previous is None):
-        return img, ""
+        return ImageProcessor.resize_keep_colour(img, target), ""
     try:
         from src.core.template_fit import lock_to_template
 
         out, report = lock_to_template(img, wireframe, previous=previous,
-                                       do_clip=config.get("clip_to_islands", True))
-        if out.size != img.size:
-            out = out.resize(img.size, Image.Resampling.LANCZOS)
-        return out, report.summary()
+                                       do_clip=config.get("clip_to_islands", True), do_clean_edges=False)
+        return ImageProcessor.resize_keep_colour(out, target), report.summary()
     except Exception as e:  # never lose a paid-for generation over post-processing
         print(f"[TemplateFit] skipped: {e}")
-        return img, ""
+        return ImageProcessor.resize_keep_colour(img, target), ""
+
+
+def pad_for_game(img: Image.Image, template: Optional[Image.Image]) -> Image.Image:
+    """
+    Edge padding for the installed texture only: spreads each panel's edge colours ~18 px (on 4K) into the empty
+    background so the game's mip-maps don't show dark lines along panel seams at a distance. Paint inside the
+    panels is untouched. Skipped when turned off (Tools menu) or there is no template.
+    """
+    if template is None or not config.get("clean_panel_edges", True):
+        return img
+    try:
+        from src.core.template_fit import clean_panel_edges
+
+        out = clean_panel_edges(img, template)
+        return ImageProcessor.resize_keep_colour(out, img.size)  # plain RGBA resize blacks out alpha-0 paint
+    except Exception as e:  # never block an install over padding
+        print(f"[TemplateFit] edge padding skipped: {e}")
+        return img
+
+
+def game_textures(img: Image.Image, template: Optional[Image.Image], finish_job: Optional[dict]):
+    """
+    Everything the game needs on top of the colour texture, built in the worker thread:
+      finish_job  {"labels", "paint_alpha", "special"} -> BODY alpha + SPEC / FRESNEL for chrome (finish_maps.py)
+      template    -> panel-edge padding (pad_for_game) for the body and the maps
+    Returns (body_image, finish_textures). body_image carries its alpha when finish_job is given.
+    """
+    maps: Dict[str, Image.Image] = {}
+    if finish_job is not None:
+        from src.core.finish_maps import build_finish_textures
+
+        res = build_finish_textures(img, finish_job.get("labels"), finish_job.get("paint_alpha", 255),
+                                    finish_job.get("special", False), finish_job.get("chrome_base", False),
+                                    finish_job.get("base_alpha"))
+        img, maps = res.body, res.maps
+    img = pad_for_game(img, template)
+    maps = {k: pad_for_game(v, template) for k, v in maps.items()}
+    return img, maps
 
 
 class RefinementWorker(QThread):
@@ -286,6 +336,9 @@ class InstallWorker(QThread):
         custom_preview_image: Optional[Image.Image] = None,
         base_livery: str = "Default",
         extra_textures: Optional[Dict[str, Image.Image]] = None,
+        install_kwargs: Optional[dict] = None,
+        edge_template: Optional[Image.Image] = None,
+        finish_job: Optional[dict] = None,
     ):
         super().__init__()
         self.car_folder = car_folder
@@ -297,9 +350,18 @@ class InstallWorker(QThread):
         self.custom_preview_image = custom_preview_image
         self.base_livery = base_livery
         self.extra_textures = extra_textures or {}
+        self.install_kwargs = install_kwargs or {}  # keep_existing / body_alpha / ... (editing an installed livery)
+        self.edge_template = edge_template  # template for game-only panel-edge padding (None = no padding)
+        self.finish_job = finish_job  # layer finishes / special base -> alpha + chrome maps (None = gloss level only)
+        self.report: dict = {}
 
     def run(self):
         try:
+            self.texture_image, finish_textures = game_textures(self.texture_image, self.edge_template,
+                                                                self.finish_job)
+            if self.finish_job is not None:
+                self.finish_type = "__preserve__"          # the alpha was just built from the layer finishes
+                self.install_kwargs.pop("body_alpha", None)
             target_dir, backup = LiveryInstaller.install_livery(
                 car_folder_name=self.car_folder,
                 livery_id=self.livery_id,
@@ -310,6 +372,9 @@ class InstallWorker(QThread):
                 custom_preview_image=self.custom_preview_image,
                 base_livery=self.base_livery,
                 extra_textures=self.extra_textures,
+                report=self.report,
+                finish_textures=finish_textures or None,
+                **self.install_kwargs,
             )
             self.success.emit(target_dir, backup)
         except Exception as e:
@@ -334,8 +399,12 @@ class ExportWorker(QThread):
         custom_preview_image: Optional[Image.Image] = None,
         base_livery: str = "Default",
         extra_textures: Optional[Dict[str, Image.Image]] = None,
+        edge_template: Optional[Image.Image] = None,
+        finish_job: Optional[dict] = None,
     ):
         super().__init__()
+        self.edge_template = edge_template
+        self.finish_job = finish_job
         self.base_livery = base_livery
         self.extra_textures = extra_textures or {}
         self.car_folder = car_folder
@@ -349,6 +418,10 @@ class ExportWorker(QThread):
 
     def run(self):
         try:
+            self.texture_image, finish_textures = game_textures(self.texture_image, self.edge_template,
+                                                                self.finish_job)
+            if self.finish_job is not None:
+                self.finish_type = "__preserve__"
             out_path = LiveryExporter.export_to_zip(
                 car_folder_name=self.car_folder,
                 livery_id=self.livery_id,
@@ -360,6 +433,7 @@ class ExportWorker(QThread):
                 custom_preview_image=self.custom_preview_image,
                 base_livery=self.base_livery,
                 extra_textures=self.extra_textures,
+                finish_textures=finish_textures or None,
             )
             self.success.emit(out_path)
         except Exception as e:
@@ -430,6 +504,9 @@ class MainWindow(QMainWindow):
         self._install_worker: Optional[InstallWorker] = None
         self._quick_install_worker: Optional[QuickInstallWorker] = None
         self._export_worker: Optional[ExportWorker] = None
+        # Set when a livery is opened from AMS2: lets Install update it in place, rebuilding only what changed
+        self._loaded_livery: Optional[LoadedLivery] = None
+        self._gloss_changed_since_load = False
 
         self._build_menu()
         self._build_ui()
@@ -493,6 +570,17 @@ class MainWindow(QMainWindow):
         self.action_clip.toggled.connect(lambda v: config.set("clip_to_islands", v))
         tools_menu.addAction(self.action_clip)
 
+        self.action_clean_edges = QAction("&Pad Panel Edges on Install (hides dark seams in game)", self,
+                                          checkable=True)
+        self.action_clean_edges.setToolTip(
+            "When installing or exporting, spreads each panel's edge colours a few pixels into the empty background "
+            "around it, so the game's texture filtering doesn't show a dark line along panel edges at a distance.\n"
+            "Only the installed file gets this - the versions you see and edit keep clean edges, and the paint "
+            "inside the panels is never changed.")
+        self.action_clean_edges.setChecked(config.get("clean_panel_edges", True))
+        self.action_clean_edges.toggled.connect(lambda v: config.set("clean_panel_edges", v))
+        tools_menu.addAction(self.action_clean_edges)
+
         self.action_orient = QAction("&Fix Rotated Panels (extra AI call per rotated panel)", self, checkable=True)
         self.action_orient.setToolTip(
             "For templates whose placeholder numbers show a panel is stored sideways/upside-down (PSD), repaint that "
@@ -509,7 +597,8 @@ class MainWindow(QMainWindow):
         # Go Menu: the main tabs
         go_menu = menu_bar.addMenu("&Go")
         self._tab_actions = []
-        for i, name in enumerate(["&AI Generation", "&Paint Editor", "&Wheels / Rims", "&Install && Export"]):
+        for i, name in enumerate(["&AI Generation", "&Paint Editor", "&Wheels / Rims", "&Install && Export",
+                                  "&Template Notes"]):
             act = QAction(name, self)
             act.setShortcut(QKeySequence(f"Alt+{i + 1}"))
             act.triggered.connect(lambda _=False, idx=i: self.tabs.setCurrentIndex(idx))
@@ -570,10 +659,12 @@ class MainWindow(QMainWindow):
         self.preview_panel.loadLiveryRequested.connect(self._open_load_livery_dialog)
         self.preview_panel.paintEditorRequested.connect(self._open_paint_editor)
         self.preview_panel.revisionChanged.connect(self._on_revision_changed)
+        self.preview_panel.finishChanged.connect(self._on_finish_changed_by_user)
+        self.preview_panel.customPreviewChanged.connect(lambda _img: self._refresh_install_summary())
         splitter.addWidget(self.preview_panel)
         splitter.setSizes([480, 720])
         ai_layout.addWidget(splitter)
-        self.tabs.addTab(ai_tab, "✦  AI Generation")
+        self.tabs.addTab(ai_tab, "1 · AI Generation")
 
         # ---------------------------------------------------------------- tab 2: Paint Editor
         self.paint_editor = PaintEditorWidget(self, embedded=True)
@@ -581,7 +672,7 @@ class MainWindow(QMainWindow):
         self.paint_editor.openLiveryRequested.connect(self._open_load_livery_dialog)
         self.paint_editor.useCurrentVersionRequested.connect(lambda: self._sync_editor(force=True))
         self.paint_editor.guide_provider = lambda: self.wireframe_panel.get_wireframe()
-        self.tabs.addTab(self.paint_editor, "🖌  Paint Editor")
+        self.tabs.addTab(self.paint_editor, "2 · Paint Editor")
         self._editor_menu_actions = [self.menuBar().insertMenu(self._help_menu.menuAction(), m)
                                      for m in self.paint_editor.menus()]
         self._applying_edit = False
@@ -599,7 +690,7 @@ class MainWindow(QMainWindow):
         wl = QVBoxLayout(wheels_tab)
         wl.setContentsMargins(10, 10, 10, 6)
         wl.addWidget(self.wheels_panel)
-        self.tabs.addTab(wheels_tab, "🛞  Wheels / Rims")
+        self.tabs.addTab(wheels_tab, "3 · Wheels / Rims")
 
         # ---------------------------------------------------------------- tab 4: Install & Export
         install_tab = QWidget()
@@ -621,7 +712,19 @@ class MainWindow(QMainWindow):
         right.addWidget(self.actions_panel)
         right.addStretch()
         il.addLayout(right, 1)
-        self.tabs.addTab(install_tab, "📦  Install && Export")
+        self.tabs.addTab(install_tab, "4 · Install && Export")
+        self._install_tab = install_tab
+
+        # ---------------------------------------------------------------- tab 5: Template Notes
+        self.template_notes_panel = TemplateNotesPanel(self)
+        self.template_notes_panel.statusMessage.connect(self.status_bar_message)
+        self.template_notes_panel.notesChanged.connect(self._on_template_notes_changed)
+        self.tabs.addTab(self.template_notes_panel, "5 · Template Notes")
+        self.wireframe_panel.notesRequested.connect(
+            lambda: self.tabs.setCurrentWidget(self.template_notes_panel))
+
+        # Gloss level sits right under Base Livery: together they decide the in-game finish
+        self.deployment_panel.add_finish_row(self.preview_panel.combo_finish, self.preview_panel.lbl_base_hint)
 
         # Keep the Gloss control's "on '<base>' base paint" hint in sync with the Base Livery
         self.deployment_panel.configChanged.connect(
@@ -638,12 +741,16 @@ class MainWindow(QMainWindow):
         cl = QHBoxLayout(corner)
         cl.setContentsMargins(0, 2, 8, 2)
         cl.setSpacing(8)
+        cl.addWidget(self._build_car_chip())
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.VLine)
+        sep.setStyleSheet("color: #3c404b;")
+        cl.addWidget(sep)
+        # Current-version text: shown in the Install button's tooltip (the AI tab already shows it), which keeps
+        # the corner narrow enough for all four tabs at the default window size.
         self.lbl_corner_version = QLabel("No livery yet")
-        self.lbl_corner_version.setStyleSheet("color: #8c9099; font-size: 11px;")
-        cl.addWidget(self.lbl_corner_version)
         self.btn_corner_install = QPushButton("💾 Install to AMS2")
-        self.btn_corner_install.setToolTip("Install the current version (car, slot and team are set in the "
-                                           "Install & Export tab)")
+        self.btn_corner_install.setToolTip("Nothing to install yet - generate, paint or load a livery first")
         self.btn_corner_install.setStyleSheet(
             "QPushButton { background-color: #2e7d32; color: white; font-weight: bold; border: none;"
             " border-radius: 3px; padding: 4px 12px; font-size: 11px; }"
@@ -663,6 +770,83 @@ class MainWindow(QMainWindow):
 
         self.deployment_panel.profileChanged.connect(self.wheels_panel.set_profile)
         self.wheels_panel.set_profile(self.deployment_panel.profile)
+
+    def _build_car_chip(self) -> QWidget:
+        """
+        Car picker + slot summary in the tab-bar corner, visible from every tab. The car decides the template
+        notes the AI gets, the wheels on offer and where the livery installs, so it should be picked first -
+        not discovered on the last tab. Shares the Install & Export tab's car list and stays in sync with it.
+        """
+        dp = self.deployment_panel
+        chip = QWidget()
+        lay = QHBoxLayout(chip)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        lbl = QLabel("🏎 Car")
+        lbl.setStyleSheet("color: #8c9099; font-size: 11px;")
+        lay.addWidget(lbl)
+
+        self.combo_corner_car = QComboBox()
+        self.combo_corner_car.setModel(dp.combo_car.model())
+        self.combo_corner_car.setEditable(True)
+        self.combo_corner_car.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.combo_corner_car.setMinimumWidth(170)
+        self.combo_corner_car.setMaxVisibleItems(20)
+        self.combo_corner_car.setToolTip("The AMS2 car this livery is for (type to search). Same setting as "
+                                         "Car Folder on the Install & Export tab.")
+        completer = QCompleter(self.combo_corner_car.model(), self.combo_corner_car)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.combo_corner_car.setCompleter(completer)
+        self.combo_corner_car.setStyleSheet(
+            "QComboBox { background-color: #1e2026; border: 1px solid #3c404b; border-radius: 3px;"
+            " padding: 2px 6px; color: #ffffff; font-size: 11px; }"
+            "QComboBox:focus { border-color: #0078d4; }")
+        self.combo_corner_car.setCurrentText(dp.get_car_folder())
+        self.combo_corner_car.textActivated.connect(self._on_corner_car_chosen)
+        lay.addWidget(self.combo_corner_car)
+
+        self.btn_corner_slot = QPushButton()
+        self.btn_corner_slot.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_corner_slot.setToolTip("Livery slot, team, base livery and gloss - click to change them")
+        self.btn_corner_slot.setStyleSheet(
+            "QPushButton { background: transparent; border: none; color: #82b1ff; font-size: 11px;"
+            " padding: 2px 4px; }"
+            "QPushButton:hover { color: #ffffff; text-decoration: underline; }")
+        self.btn_corner_slot.clicked.connect(lambda: self.tabs.setCurrentWidget(self._install_tab))
+        lay.addWidget(self.btn_corner_slot)
+
+        dp.combo_car.currentTextChanged.connect(self._sync_corner_car)
+        dp.configChanged.connect(self._refresh_corner_slot)
+        self._refresh_corner_slot()
+        return chip
+
+    def _on_corner_car_chosen(self, text: str) -> None:
+        text = (text or "").strip()
+        dp = self.deployment_panel
+        if dp.combo_car.findText(text) == -1:
+            # typed something that isn't a car folder - put the real choice back
+            self.combo_corner_car.setCurrentText(dp.get_car_folder())
+            self.status_bar_message(f"No car folder called '{text}' in your AMS2 Overrides.")
+            return
+        if text != dp.get_car_folder():
+            dp.combo_car.setCurrentText(text)
+
+    def _sync_corner_car(self, text: str) -> None:
+        if not hasattr(self, "combo_corner_car") or self.combo_corner_car.currentText() == text:
+            return
+        self.combo_corner_car.blockSignals(True)
+        self.combo_corner_car.setCurrentText(text)
+        self.combo_corner_car.blockSignals(False)
+
+    def _refresh_corner_slot(self) -> None:
+        if not hasattr(self, "btn_corner_slot"):
+            return
+        dp = self.deployment_panel
+        team = dp.get_team_name() or "no team"
+        if len(team) > 18:
+            team = team[:17] + "…"
+        self.btn_corner_slot.setText(f"Slot #{dp.get_livery_id()} · {team} ⚙")
 
     def _build_install_summary(self) -> QGroupBox:
         box = QGroupBox("VERSION TO INSTALL")
@@ -702,12 +886,16 @@ class MainWindow(QMainWindow):
             edits = "<br><span style='color:#ffb74d'>⚠ The Paint Editor has edits that aren't applied yet - " \
                     "you'll be asked to apply them before installing.</span>"
         wheels = " + custom rims" if self.wheels_panel.get_extra_textures() else ""
+        update = ""
+        plan = self._existing_livery_plan()
+        if plan is not None:
+            update = f"<br><br><span style='color:#81c784'>♻ {plan['summary']}.</span>"
         self.lbl_install_info.setText(
             f"<b style='color:white; font-size:13px'>{rev.label}</b> &nbsp; <span>{state}</span><br><br>"
             f"Car: <b>{dp.get_car_folder() or '—'}</b><br>"
             f"Slot: <b>#{dp.get_livery_id()}</b> &nbsp; Team: <b>{dp.get_team_name() or '—'}</b><br>"
             f"Base livery: <b>{dp.get_base_livery()}</b> &nbsp; Gloss: <b>{self.preview_panel.get_finish()}</b>"
-            f"<br>Texture: {rev.image.size[0]} × {rev.image.size[1]} px{wheels}{edits}"
+            f"<br>Texture: {rev.image.size[0]} × {rev.image.size[1]} px{wheels}{update}{edits}"
         )
 
     # ==========================================================================
@@ -730,6 +918,9 @@ class MainWindow(QMainWindow):
         rev = self.preview_panel.current_revision()
         self.lbl_corner_version.setText(f"Current: {rev.label}" if rev else "No livery yet")
         self.btn_corner_install.setEnabled(rev is not None)
+        self.btn_corner_install.setToolTip(
+            f"Install {rev.label} to the car and slot shown on the left (auto-backup first)" if rev
+            else "Nothing to install yet - generate, paint or load a livery first")
         self.paint_editor.set_current_version_available(rev.label if rev else None)
         self._refresh_install_summary()
         if not self._applying_edit and self.tabs.currentWidget() is self.paint_editor:
@@ -871,6 +1062,14 @@ class MainWindow(QMainWindow):
         """Passes loaded wireframe into the preview viewport (overlay) and the Paint Editor (panel guide)."""
         self.preview_panel.set_wireframe(img)
         self.paint_editor.set_guide_image(img)
+        from src.core.template_fit import sheet_size
+
+        self._remember_sheet_shape(self.deployment_panel.get_car_folder(), sheet_size(img.size))
+        self.template_notes_panel.set_template(img, name)
+        self._on_template_notes_changed()
+
+    def _on_template_notes_changed(self) -> None:
+        self.wireframe_panel.set_notes_summary(self.template_notes_panel.summary())
 
     def _assemble_current_prompts(self) -> Tuple[str, str]:
         """Synthesizes structured user prompt and system instruction strictly from references and style text."""
@@ -1145,7 +1344,8 @@ class MainWindow(QMainWindow):
 
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            out, report = lock_to_template(rev.image, wf, do_clip=config.get("clip_to_islands", True))
+            out, report = lock_to_template(rev.image, wf, do_clip=config.get("clip_to_islands", True),
+                                       do_clean_edges=False)
             if out.size != rev.image.size:
                 out = out.resize(rev.image.size, Image.Resampling.LANCZOS)
         finally:
@@ -1199,7 +1399,20 @@ class MainWindow(QMainWindow):
     ):
         meta = meta or {}
         label = f"v1 (Loaded: {team_name[:18]})" if team_name else "v1 (Loaded)"
-        self.preview_panel.reset_revisions(texture_img, label=label)
+        # The body's alpha is its matte / gloss mask, not transparency: show and edit the colour opaque, keep the
+        # mask for install (a matte livery used to open as an empty canvas with only its glossy stickers).
+        shown = opaque_body(texture_img)
+        # The game file is square (4096 x 4096); a car with a 2:3 template is edited at 4096 x 6143. Open it in that
+        # shape, or everything looks squashed against the template. Install squares it again.
+        shape = self._sheet_shape_for(car_folder)
+        if shape and abs(shape[0] / shape[1] - shown.width / shown.height) > 0.01:
+            shown = ImageProcessor.resize_keep_colour(shown, shape)
+        # Remember what was loaded (before the panels below trigger a summary refresh)
+        self._loaded_livery = LoadedLivery.from_meta(meta, shown, preview_img, body_mask=texture_img)
+        self._gloss_changed_since_load = False
+        self.preview_panel.reset_revisions(shown, label=label)
+        self.preview_panel.revisions[0].project = self._split_loaded_layers(shown, texture_img)
+        self._loaded_labels = self._current_label_map()   # untouched layers -> keep the installed body as is
         self.preview_panel.set_custom_preview_image(preview_img)
 
         if car_folder:
@@ -1226,8 +1439,207 @@ class MainWindow(QMainWindow):
         self.wheels_panel.refresh_palette()
 
         self.deployment_panel.check_id_collision()
+        self._refresh_install_summary()
         wheel_note = " (incl. custom rims)" if extras else ""
-        self.status_bar.show_info(f"Loaded existing livery '{team_name}'{wheel_note} into editor")
+        if self._loaded_livery is not None:
+            self.status_bar.show_info(
+                f"Loaded '{team_name}'{wheel_note}. Change anything (preview, rims, paint) and Install - only the "
+                "files you changed are rewritten."
+            )
+        else:
+            self.status_bar.show_info(f"Loaded existing livery '{team_name}'{wheel_note} into editor")
+
+    @staticmethod
+    def _split_loaded_layers(shown: Image.Image, body_mask: Image.Image):
+        """
+        Opens an installed livery as layers again: the whole body as 'Base Livery' (BASE PAINT, gets the base's
+        matte / metallic effect) plus its stickers - read back from the BODY alpha - as a Sticker layer in
+        STICKERS & DECALS. None when the alpha has no stickers to separate (the editor then opens the plain image).
+        """
+        from src.core.livery_edit import sticker_mask
+        from src.ui.editor.layers import ProjectData, RasterLayer, new_image
+        from src.ui.qt_image import pil_to_qimage
+
+        mask = sticker_mask(body_mask)
+        if mask is None:
+            return None
+        w, h = shown.size
+        if mask.size != (w, h):
+            mask = mask.resize((w, h), Image.Resampling.NEAREST)   # body opened in the template's shape
+        stickers = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        stickers.paste(shown, (0, 0), mask)
+        sticker_layer = RasterLayer("Stickers (from livery)", pil_to_qimage(stickers))
+        sticker_layer.finish = "Sticker"
+        return ProjectData(w, h, [RasterLayer("Base Livery", pil_to_qimage(shown)),
+                                  RasterLayer("Paint 1", new_image(w, h)), sticker_layer])
+
+    @staticmethod
+    def _remember_sheet_shape(car: str, size) -> None:
+        """Per car, the working sheet's size (template shape) - used to open installed liveries un-squashed."""
+        if not car or not size:
+            return
+        shapes = dict(config.get("sheet_shapes", {}) or {})
+        val = [int(size[0]), int(size[1])]
+        if shapes.get(car) != val:
+            shapes[car] = val
+            config.set("sheet_shapes", shapes)
+
+    def _sheet_shape_for(self, car: str):
+        """Working-sheet size for `car`: remembered from its last install / template, else the loaded template."""
+        s = (config.get("sheet_shapes", {}) or {}).get(car or "")
+        if s:
+            return int(s[0]), int(s[1])
+        wf = self.wireframe_panel.get_wireframe()
+        if wf is not None:
+            from src.core.template_fit import sheet_size
+
+            return sheet_size(wf.size)
+        return None
+
+    def _current_label_map(self):
+        """Per-pixel finish labels of the current version's layers (None = all Paint / no layers)."""
+        from src.ui.editor.layers import finish_label_map
+
+        rev = self.preview_panel.current_revision()
+        if rev is None or rev.project is None:
+            return None
+        pr = rev.project
+        return finish_label_map(pr.layers, pr.width, pr.height)
+
+    def _on_finish_changed_by_user(self, _name: str) -> None:
+        """Picking a Gloss level after loading means: rebuild the body alpha with it (not the original mask)."""
+        if self._loaded_livery is not None:
+            self._gloss_changed_since_load = True
+        self._refresh_install_summary()
+
+    def _confirm_slot_overwrite(self, car: str, livery_id: int, allow_same_loaded: bool = True) -> bool:
+        """
+        Asks before an install replaces a DIFFERENT livery in the chosen slot. True = go ahead.
+        No question when the slot is free, or when you're updating the livery you opened from that slot.
+        """
+        try:
+            existing = XMLManager.check_collision(LiveryInstaller.get_car_xml_path(car), livery_id)
+        except Exception:
+            return True
+        if not existing:
+            return True
+        loaded = self._loaded_livery
+        if allow_same_loaded and loaded is not None and loaded.is_same_slot(car, livery_id):
+            return True
+        name = existing.get("name") or f"livery #{livery_id}"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Replace existing livery?")
+        box.setText(f"Slot #{livery_id} on <b>{car}</b> already has the livery <b>{name}</b>.")
+        box.setInformativeText(
+            "Installing replaces it in the game - that livery won't show any more.\n\n"
+            "The car XML is backed up first, so 'Restore Previous Backup' can bring it back.\n"
+            "To keep it, choose another Livery ID instead.")
+        replace = box.addButton("Replace it", QMessageBox.ButtonRole.DestructiveRole)
+        other = box.addButton("Choose another slot", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(other)
+        box.exec()
+        if box.clickedButton() is replace:
+            return True
+        self.tabs.setCurrentWidget(self._install_tab)
+        self.deployment_panel.spin_id.setFocus()
+        self.deployment_panel.spin_id.selectAll()
+        self.status_bar_message(f"Pick a different Livery ID - slot #{livery_id} has '{name}'.")
+        return False
+
+    def _finish_job(self, plan: Optional[dict] = None):
+        """
+        What the installer needs for the in-game finish, or None for the plain gloss-level path.
+        Returns False when the user cancelled after a warning.
+          labels       per-pixel finish from the Paint Editor layers of the current version (None = all Paint)
+          paint_alpha  Gloss Level for Paint pixels on a normal base
+          special      Matte / Metallic base -> Paint pixels get alpha 0 so the base's effect actually shows
+        """
+        from src.core.finish_maps import CHROME, is_chrome_base, is_special_base
+        from src.ui.editor.layers import finish_label_map
+        from src.utils.constants import FINISH_ALPHA_MAP, normalize_finish
+
+        rev = self.preview_panel.current_revision()
+        base = self.deployment_panel.get_base_livery()
+        special = is_special_base(base)
+        labels = None
+        if rev is not None and rev.project is not None:
+            pr = rev.project
+            labels = finish_label_map(pr.layers, pr.width, pr.height)
+        keeps_alpha = bool(plan) and plan.get("kwargs", {}).get("body_alpha") is not None
+        loaded = getattr(self, "_loaded_labels", None)
+        if keeps_alpha and labels is not None and loaded is not None and labels.shape == loaded.shape \
+                and np.array_equal(labels, loaded):
+            # an opened livery whose layer finishes weren't touched (its stickers were split out on load): the
+            # installed mask already says the same - keep it (and reuse the body file when nothing else changed)
+            labels = None
+        has_chrome = labels is not None and bool((labels == CHROME).any())
+        if has_chrome and not is_chrome_base(base):
+            profile = self.deployment_panel.profile
+            chrome_name = next((b for b in (profile.base_liveries if profile else []) if is_chrome_base(b)), None)
+            if chrome_name:
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setWindowTitle("Use the Chrome base livery?")
+                box.setText(f"This livery has Chrome layers, but the Base Livery is '{base}'.")
+                box.setInformativeText(
+                    "AMS2 only shows chrome maps on the car's 'Chrome' base livery - on other bases the chrome "
+                    "areas come out as plain grey paint.")
+                switch = box.addButton(f"Switch to '{chrome_name}'", QMessageBox.ButtonRole.AcceptRole)
+                keep = box.addButton(f"Keep '{base}'", QMessageBox.ButtonRole.NoRole)
+                box.addButton(QMessageBox.StandardButton.Cancel)
+                box.setDefaultButton(switch)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is switch:
+                    self.deployment_panel.set_base_livery(chrome_name)
+                    base = chrome_name
+                    special = False
+                elif clicked is not keep:
+                    return False
+            else:
+                QMessageBox.warning(self, "No Chrome base livery",
+                                    f"'{self.deployment_panel.get_car_folder()}' has no 'Chrome' base livery, so the "
+                                    "chrome areas will most likely install as plain grey paint.")
+        chrome_base = is_chrome_base(base)
+        if labels is None and not chrome_base and (not special or keeps_alpha):
+            return None  # plain gloss level, or an opened livery whose own paint-fx mask is kept
+        if has_chrome:
+            profile = self.deployment_panel.profile
+            if profile is not None and not profile.supports("FRESNEL"):
+                QMessageBox.warning(self, "Chrome not supported",
+                                    f"'{self.deployment_panel.get_car_folder()}' doesn't list SPEC / FRESNEL maps in "
+                                    "its _dist.xml, so the chrome areas will install as plain grey paint.")
+        return {"labels": labels, "special": special, "chrome_base": chrome_base,
+                "paint_alpha": FINISH_ALPHA_MAP[normalize_finish(self.preview_panel.get_finish())],
+                # opened from AMS2 and not re-glossed: plain paint keeps the livery's own mask
+                "base_alpha": plan["kwargs"]["body_alpha"] if keeps_alpha else None}
+
+    def _existing_livery_plan(self) -> Optional[dict]:
+        """What an install would keep / rebuild for the livery opened from AMS2 (None if nothing was opened)."""
+        loaded = self._loaded_livery
+        texture = self.preview_panel.get_generated_image()
+        if loaded is None or texture is None or not self.preview_panel.revisions:
+            return None
+        car = self.deployment_panel.get_car_folder()
+        livery_id = self.deployment_panel.get_livery_id()
+        folder = None
+        if loaded.is_same_slot(car, livery_id):
+            try:
+                folder = LiveryInstaller.reusable_folder(car, livery_id, loaded.paths.get("BODY", ""))
+            except Exception:
+                folder = None
+        return loaded.plan(
+            car=car,
+            livery_id=livery_id,
+            body=texture,
+            body_root=self.preview_panel.revisions[0].image,
+            preview=self.preview_panel.get_custom_preview_image(),
+            wheels=self.wheels_panel.get_extra_textures(),
+            gloss_changed=self._gloss_changed_since_load,
+            reusable_folder=folder,
+            current_stamp=lambda rel: LiveryInstaller.file_stamp(car, rel),
+        )
 
     # ==========================================================================
     # Paint Editor
@@ -1282,13 +1694,39 @@ class MainWindow(QMainWindow):
 
         if not car_folder:
             QMessageBox.warning(self, "Invalid Car Folder",
-                                "Please select or enter a target car folder in the Install & Export tab.")
+                                "Pick the car at the top right of the window (or Car Folder on the Install & Export tab).")
             self.tabs.setCurrentIndex(3)
             return
+        if not self._confirm_slot_overwrite(car_folder, livery_id):
+            return
+        wf = self.wireframe_panel.get_wireframe()
+        if wf is not None:   # the template you work with on this car decides how its liveries open again
+            from src.core.template_fit import sheet_size
+
+            self._remember_sheet_shape(car_folder, sheet_size(wf.size))
 
         wheels = self.wheels_panel.get_extra_textures()
         wheel_txt = " + custom rims" if wheels else ""
-        self._set_busy(True, f"Installing '{team_name}' #{livery_id}{wheel_txt} to AMS2 ({finish} finish)...")
+        plan = self._existing_livery_plan()
+        install_kwargs = dict(plan["kwargs"]) if plan else {}
+        finish_job = self._finish_job(plan)
+        if finish_job is False:
+            return
+        if plan is None:
+            # fresh install over a slot: drop chrome maps left by whatever livery used the slot before
+            install_kwargs["remove_textures"] = sorted(set(install_kwargs.get("remove_textures") or ()) |
+                                                       {"SPEC", "FRESNEL"})
+        if finish_job is not None and install_kwargs.get("keep_existing"):
+            # the body alpha (and maybe the chrome maps) change with the layer finishes - rebuild them
+            install_kwargs["keep_existing"] = {k: v for k, v in install_kwargs["keep_existing"].items()
+                                               if k.upper() not in ("BODY", "SPEC", "FRESNEL")}
+        if plan and plan["in_place"] and not plan["rebuilt"] and not plan["removed"]:
+            busy_msg = f"Updating '{team_name}' #{livery_id} in AMS2 (no texture changes)..."
+        elif plan:
+            busy_msg = f"{plan['summary']}..."
+        else:
+            busy_msg = f"Installing '{team_name}' #{livery_id}{wheel_txt} to AMS2 ({finish} finish)..."
+        self._set_busy(True, busy_msg)
 
         self._install_worker = InstallWorker(
             car_folder=car_folder,
@@ -1299,7 +1737,10 @@ class MainWindow(QMainWindow):
             finish_type=finish,
             custom_preview_image=custom_preview,
             base_livery=self.deployment_panel.get_base_livery(),
-            extra_textures=self.wheels_panel.get_extra_textures(),
+            extra_textures=wheels,
+            install_kwargs=install_kwargs,
+            edge_template=self.wireframe_panel.get_wireframe(),
+            finish_job=finish_job,
         )
         self._install_worker.success.connect(self._on_install_success)
         self._install_worker.error.connect(self._on_install_error)
@@ -1309,12 +1750,24 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self.deployment_panel.check_id_collision()
         msg = f"Livery successfully installed to:\n{target_dir}\n\n"
-        if any(target_dir.glob("wheel_*.dds")):
+        report = getattr(self.sender(), "report", None) or {}
+        names = {"BODY": "body", "PREVIEW": "preview", "WHEELDIFF": "rim", "WHEELBLURDIFF": "blur rim",
+                 "SPEC": "spec map", "FRESNEL": "chrome map"}
+        if report.get("kept"):
+            msg += "Rewritten: " + (", ".join(names.get(n, n) for n in report.get("built", [])) or "nothing") + "\n"
+            msg += "Kept as-is: " + ", ".join(names.get(n, n) for n in report["kept"]) + "\n"
+            if report.get("removed"):
+                msg += "Removed (back to base livery): " + ", ".join(names.get(n, n) for n in report["removed"]) + "\n"
+            msg += "\n"
+        elif any(target_dir.glob("wheel_*.dds")):
             msg += "Custom wheel rims installed too.\n\n"
+        if "FRESNEL" in report.get("built", []):
+            msg += "Chrome maps written (body_spec.dds + body_fresnel.dds).\n\n"
         if backup_path:
             msg += f"Backup created:\n{backup_path.name}"
         else:
             msg += "Created new car XML configuration."
+        msg += "\n\nIf AMS2 is running, restart it - it keeps the old textures until then."
 
         self.status_bar.show_info(f"Livery installed to AMS2 successfully ({target_dir.name})")
         QMessageBox.information(self, "Installation Complete", msg)
@@ -1338,6 +1791,8 @@ class MainWindow(QMainWindow):
         team_name = self.deployment_panel.get_team_name()
         driver = self.deployment_panel.get_driver()
         finish = self.preview_panel.get_finish()
+        if not self._confirm_slot_overwrite(car_folder, livery_id, allow_same_loaded=False):
+            return
 
         # 1. File picker for livery texture file
         file_filter = "Livery Images (*.dds *.png *.jpg *.jpeg *.bmp *.tga *.webp);;DDS Textures (*.dds);;All Files (*.*)"
@@ -1360,7 +1815,8 @@ class MainWindow(QMainWindow):
         reply = QMessageBox.question(
             self,
             "Preview Thumbnail",
-            "Would you like to select a custom in-game preview image (2048x600, e.g. a showroom screenshot)?\n\n"
+            "Would you like to select a custom in-game preview image (2048x768, e.g. a PNG made with\n"
+            "'From Screenshot' in the preview box)?\n\n"
             "• Click 'Yes' to choose an image file\n"
             "• Click 'No' to auto-generate thumbnail from the livery texture",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
@@ -1372,7 +1828,7 @@ class MainWindow(QMainWindow):
             prev_filter = "Image Files (*.png *.jpg *.jpeg *.bmp *.tga *.webp);;All Files (*.*)"
             prev_file, _ = QFileDialog.getOpenFileName(
                 self,
-                "Select Preview Image (2048x600)",
+                "Select Preview Image (2048x768)",
                 "",
                 prev_filter,
             )
@@ -1428,6 +1884,9 @@ class MainWindow(QMainWindow):
         finish = self.preview_panel.get_finish()
         custom_preview = self.preview_panel.get_custom_preview_image()
 
+        finish_job = self._finish_job()
+        if finish_job is False:
+            return
         default_zip_name = f"{slugify(team_name)}_{car_folder}_{livery_id}_livery.zip"
         save_path, _ = QFileDialog.getSaveFileName(
             self, "Export Shareable Livery ZIP", default_zip_name, "ZIP Archives (*.zip)"
@@ -1448,6 +1907,8 @@ class MainWindow(QMainWindow):
             custom_preview_image=custom_preview,
             base_livery=self.deployment_panel.get_base_livery(),
             extra_textures=self.wheels_panel.get_extra_textures(),
+            edge_template=self.wireframe_panel.get_wireframe(),
+            finish_job=finish_job,
         )
         self._export_worker.success.connect(self._on_export_success)
         self._export_worker.error.connect(self._on_export_error)

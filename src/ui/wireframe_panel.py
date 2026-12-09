@@ -44,6 +44,7 @@ class WireframePanel(QGroupBox):
     """Panel for vehicle UV wireframe / template ingestion (file, ZIP, or URL)."""
 
     wireframeLoaded = Signal(object, str)  # (PIL.Image, display_name)
+    notesRequested = Signal()              # open the Template Notes tab
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__("TEMPLATE / WIREFRAME", parent)
@@ -122,6 +123,19 @@ class WireframePanel(QGroupBox):
         self.info_label.setStyleSheet("color: #707580; font-size: 11px; font-style: italic;")
         layout.addWidget(self.info_label)
 
+        # 4. Template notes (up arrows / notes for the AI) for this template, set up in the Template Notes tab
+        self.btn_notes = QPushButton()
+        self.btn_notes.setFlat(True)
+        self.btn_notes.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_notes.setStyleSheet(
+            "QPushButton { color: #8fb8ff; font-size: 11px; border: none; text-align: center; padding: 2px; }"
+            "QPushButton:hover { color: #ffffff; text-decoration: underline; }")
+        self.btn_notes.setToolTip("Add 'this way up' arrows and notes the AI reads from the template "
+                                  "(saved per template)")
+        self.btn_notes.clicked.connect(self.notesRequested.emit)
+        self.btn_notes.setVisible(False)
+        layout.addWidget(self.btn_notes)
+
     def _on_file_dropped(self, file_path: Path):
         try:
             img, name = TemplateLoader.load_from_path(file_path)
@@ -163,6 +177,15 @@ class WireframePanel(QGroupBox):
         self.info_label.setText(f"📐 {name} ({w} × {h} px)")
         self.info_label.setStyleSheet("color: #4CAF50; font-size: 11px; font-weight: bold;")
         self.wireframeLoaded.emit(img, name)
+
+    def set_notes_summary(self, summary: str) -> None:
+        """'2 up arrows · 1 note' or '' (no notes yet) for the loaded template."""
+        if self.current_wireframe is None:
+            self.btn_notes.setVisible(False)
+            return
+        self.btn_notes.setText(f"📝 Template notes: {summary}  ›" if summary else
+                               "📝 Add up arrows & notes for the AI  ›")
+        self.btn_notes.setVisible(True)
 
     def get_wireframe(self) -> Optional[Image.Image]:
         return self.current_wireframe
