@@ -1,6 +1,6 @@
 """
 Tests for v1.1: car profiles (_dist.xml parsing), tolerant XML editing, wheel textures,
-2048x600 previews and the layered Paint Editor.
+2048x768 previews and the layered Paint Editor.
 """
 
 import shutil
@@ -175,7 +175,7 @@ class TestWheelInstall(unittest.TestCase):
         with Image.open(target / "wheel_diff.dds") as w:
             self.assertEqual(w.size, (1024, 1024))
         with Image.open(target / "preview.dds") as pv:
-            self.assertEqual(pv.size, (2048, 600))
+            self.assertEqual(pv.size, (2048, 768))
         entry = XMLManager.check_collision(LiveryInstaller.get_car_xml_path("bmw_m4_gt3"), 70)
         self.assertEqual(entry["base_livery"], "Chrome")
         self.assertIn("WHEELDIFF", entry["textures"])
@@ -319,10 +319,48 @@ class TestTemplateLock(unittest.TestCase):
         from src.core.template_fit import prepare_for_ai
 
         tpl, _ = self._template()
-        sent = prepare_for_ai(tpl).image
-        lo, hi = sent.convert("L").getextrema()
-        self.assertEqual(lo, 0)          # black panel outlines ...
-        self.assertGreater(hi, 200)      # ... on light panels - not a solid black square
+        prep = prepare_for_ai(tpl)
+        self.assertEqual(prep.panel_count, 4)
+        lum = np.asarray(prep.image.convert("L"))
+        lo, hi = int(lum.min()), int(lum.max())
+        self.assertLess(lo, 40)          # dark background ...
+        self.assertGreater(hi, 200)      # ... with light panels on it - not a solid black square
+        # No black panel outlines by default: the model copied them into its paint as black lines on every edge.
+        self.assertLess(float((lum < 10).mean()), 0.001)
+
+    def test_edge_padding_only_on_install(self):
+        """Versions shown/edited keep clean panel edges; only the installed texture gets the padding."""
+        from src.ui.main_window import fit_to_template, pad_for_game
+
+        tpl, s = self._template()
+        bg = (18, 20, 24, 255)
+        livery = Image.new("RGBA", (1024, 1024), bg)
+        d = ImageDraw.Draw(livery)
+        for poly in ([(100, 100), (900, 120), (950, 700), (120, 650)], [(1100, 150), (1900, 150), (1900, 500), (1100, 500)],
+                     [(200, 900), (1800, 900), (1700, 1400), (300, 1400)], [(400, 1550), (900, 1550), (900, 1950), (400, 1950)]):
+            d.polygon([(x * s, y * s) for x, y in poly], fill=(220, 30, 30, 255))
+        # the AI paints a touch past the drawn outline (clip keeps a few px) - cover the second panel fully
+        d.rectangle([1100 * s - 3, 150 * s - 3, 1900 * s + 3, 500 * s + 3], fill=(220, 30, 30, 255))
+        probe = (int(1100 * s) - 6, int(320 * s))  # just left of the second panel, in the background
+
+        with patch("src.ui.main_window.config.get", side_effect=lambda k, dflt=None: True):
+            shown, _ = fit_to_template(livery, tpl)
+            installed = pad_for_game(shown, tpl)
+        k = shown.width / livery.width            # versions come out at the template's working sheet size
+        # 6 px past the painted edge (the 3 px overrun scales with the sheet; the ~18 px padding doesn't)
+        probe = (int(1100 * s * k - 3 * k) - 6, int(320 * s * k))
+        self.assertLess(shown.getpixel(probe)[0], 60)        # still dark background - no smear in the version
+        self.assertGreater(installed.getpixel(probe)[0], 150)  # padded with the panel's red for the game
+
+    def test_ai_guide_outlines_are_optional(self):
+        from src.core.template_fit import analyse_template, render_ai_guide
+
+        tpl, _ = self._template()
+        analysis = analyse_template(tpl)
+        self.assertIsNotNone(analysis)
+        plain = np.asarray(render_ai_guide(tpl, analysis).convert("L"))
+        outlined = np.asarray(render_ai_guide(tpl, analysis, outlines=True).convert("L"))
+        self.assertGreater(float((outlined < 10).mean()), float((plain < 10).mean()) + 0.005)
 
     def test_generate_realigns_drifted_output(self):
         from unittest.mock import MagicMock
@@ -385,7 +423,7 @@ class TestLowContrastTemplate(unittest.TestCase):
         arr = np.asarray(prep.image)
         self.assertLess(arr[2, 2].max(), 40)                   # dark background, as the prompt demands
         self.assertIn("TEMPLATE LAYOUT", prep.layout_text)
-        self.assertIn("P4:", prep.layout_text)
+        self.assertIn(f"{n} panels", prep.layout_text)
 
     def test_prompt_contains_map_rules_and_measured_layout(self):
         from unittest.mock import patch as _patch
@@ -430,7 +468,8 @@ class TestRotatedPanels(unittest.TestCase):
             for x in range(l, r, 40):
                 d.line([(x, t), (x, b)], fill=(255, 255, 255), width=1)
         # top strip stored upside-down, bottom upright (like Reiza's RSide / LSide '35' layers)
-        tf.register_markers(img, [("35", (500, 100, 600, 180), 180.0), ("35", (500, 844, 600, 924), 0.0)])
+        tf.register_markers(img, [("35", (500, 100, 600, 180), 180.0, "RSide"),
+                                  ("35", (500, 844, 600, 924), 0.0, "LSide")])
         return img
 
     def test_orientation_is_explicit_in_layout(self):
@@ -442,8 +481,13 @@ class TestRotatedPanels(unittest.TestCase):
         rotated = a.rotated_panels()
         self.assertEqual([(i, r) for i, r, _ in rotated], [(0, 180)])
         text = tf.prepare_for_ai(tpl).layout_text
-        self.assertIn("P1 is stored UPSIDE-DOWN", text)
-        self.assertIn("P2 is stored UPRIGHT", text)
+        self.assertIn("top-centre of the sheet", text)
+        self.assertIn("upside-down on the sheet", text)
+        self.assertIn("bottom-centre of the sheet", text)
+        self.assertIn("upright on the sheet", text)
+        self.assertIn("the one from the brief", text)          # don't copy the placeholder '35'
+        self.assertNotIn("flame", text.lower())
+        self.assertIn("template label 'RSide'", text)          # PSD group names tell the model which side
 
     def test_upright_pass_rotates_repaint_back_into_panel(self):
         from src.core.ai_engine import AIEngine

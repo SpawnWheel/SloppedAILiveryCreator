@@ -56,13 +56,14 @@ class TestPromptPack(unittest.TestCase):
         self.assertIn("ARTWORK ORIENTATION (", t)
         self.assertIn("OPEN HOLES / CUT-OUTS", t)
         self.assertIn("LEFT/RIGHT SYMMETRY (", t)
-        self.assertIn("expert automotive texture artist", t)   # system rules merged in
+        self.assertIn("professional race livery designer", t)  # system rules merged in
+        self.assertEqual(t.count("GEOMETRY LOCK"), 1)            # ...and not repeated
         self.assertIn("Image 1 = 01_template.png", t)
         self.assertEqual(t, (pack.folder / "prompt.txt").read_text(encoding="utf-8"))
 
     def test_without_template(self):
         pack = self._pack(wireframe=None)
-        self.assertNotIn("GEOMETRY LOCK", pack.prompt_text)
+        self.assertNotIn("HOW TO READ IMAGE 1", pack.prompt_text)
         self.assertEqual(pack.image_paths[0].name, "01_color_palette_theme.png")
 
     def test_import_undoes_padding(self):
@@ -71,7 +72,7 @@ class TestPromptPack(unittest.TestCase):
         self.assertIsNotNone(info)
         padded = Image.open(pack.image_paths[0])
         out = normalize_external_result(padded.resize((1024, 512)), info, target_resolution=1024)
-        self.assertEqual(out.size, (1024, 512))
+        self.assertEqual(out.size, (2048, 1024))    # template shape, short side at the target (sheet_size)
         self.assertEqual(out.mode, "RGBA")
         sq = normalize_external_result(Image.new("RGB", (300, 300)), None, target_resolution=512)
         self.assertEqual(sq.size, (512, 512))

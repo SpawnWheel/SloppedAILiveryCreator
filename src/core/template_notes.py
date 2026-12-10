@@ -6,6 +6,12 @@ Template notes: guide marks the user puts on a car's UV template, saved once per
   * Notes     - short pieces of text placed anywhere on the sheet ("this is the roof", "keep plain", ...),
                 drawn onto Image 1 as numbered yellow boxes and repeated in the prompt so the model reads them
                 reliably.
+  * Areas     - lasso outlines (A1, A2, ...), drawn onto Image 1 and explained in the prompt like the arrows:
+                  note          (cyan) - the area's note applies inside the outline
+                  out of bounds (red)  - the livery's paint carries on through it, but no logos, numbers, text or
+                                         other important elements go there (e.g. a hooked flap that wraps away).
+                                         Optionally (setting `out_of_bounds_cleanup`) a masked edit after each
+                                         generation removes anything the model still put there.
 
 The prompt tells the model the marks are guidance only: it must not paint them, or their text, into the livery.
 Anything the model still copies into the dark background is cut away by the template clip afterwards.
@@ -43,6 +49,12 @@ NOTE_FONT = 0.0125                  # note text height as a fraction of the shee
 NOTE_WRAP = 28                      # characters per line before a note wraps
 MAX_NOTE_CHARS = 140
 
+# Lasso areas: kind -> (outline colour, label shown on Image 1 / in the editor)
+AREA_KINDS = {
+    "note": ((0, 200, 255), "NOTE"),
+    "out": ((255, 40, 40), "OUT OF BOUNDS"),
+}
+
 
 # ----------------------------------------------------------------------------------------------
 # Data
@@ -66,15 +78,37 @@ class Note:
 
 
 @dataclass
+class NoteArea:
+    """A lasso area: polygons applied in order ("add" fills, "sub" cuts out), in fractions of the template."""
+    parts: List[Tuple[str, List[Point]]] = field(default_factory=list)
+    kind: str = "note"        # note | out
+    text: str = ""
+
+    def bbox(self) -> Tuple[float, float, float, float]:
+        pts = [pt for op, poly in self.parts if op == "add" for pt in poly]
+        if not pts:
+            return (0.0, 0.0, 0.0, 0.0)
+        xs, ys = [x for x, _ in pts], [y for _, y in pts]
+        return (min(xs), min(ys), max(xs), max(ys))
+
+    def moved(self, dx: float, dy: float) -> "NoteArea":
+        return NoteArea([(op, [(x + dx, y + dy) for x, y in poly]) for op, poly in self.parts], self.kind, self.text)
+
+
+@dataclass
 class TemplateNotes:
     fingerprint: str = ""
     name: str = ""
     arrows: List[UpArrow] = field(default_factory=list)
     notes: List[Note] = field(default_factory=list)
+    areas: List[NoteArea] = field(default_factory=list)
     legacy: dict = field(default_factory=dict)   # keys from older versions of this file, kept untouched
 
     def is_empty(self) -> bool:
-        return not (self.arrows or self.text_notes())
+        return not (self.arrows or self.text_notes() or self.areas)
+
+    def areas_of(self, kind: str) -> List[NoteArea]:
+        return [a for a in self.areas if a.kind == kind]
 
     def text_notes(self) -> List[Note]:
         """Notes that actually say something."""
@@ -87,18 +121,23 @@ class TemplateNotes:
         tn = self.text_notes()
         if tn:
             parts.append(f"{len(tn)} note{'s' if len(tn) != 1 else ''}")
+        if self.areas:
+            parts.append(f"{len(self.areas)} area{'s' if len(self.areas) != 1 else ''}")
         return " · ".join(parts)
 
     # ------------------------------------------------------------------ (de)serialisation
     def to_json(self) -> dict:
         d = dict(self.legacy)
         d.update({
-            "version": 2,
+            "version": 3,
             "fingerprint": self.fingerprint,
             "name": self.name,
             "arrows": [{"pos": list(a.pos), "angle": round(float(a.angle), 2), "scale": round(float(a.scale), 3)}
                        for a in self.arrows],
             "notes": [{"pos": list(n.pos), "text": n.text} for n in self.notes],
+            "areas": [{"kind": a.kind, "text": a.text,
+                       "parts": [{"op": op, "pts": [[round(x, 5), round(y, 5)] for x, y in poly]}
+                                 for op, poly in a.parts]} for a in self.areas],
         })
         return d
 
@@ -119,7 +158,17 @@ class TemplateNotes:
                 n.notes.append(Note(pt(t["pos"]), str(t.get("text", ""))[:MAX_NOTE_CHARS]))
             except Exception:
                 pass
-        known = {"version", "fingerprint", "name", "arrows", "notes"}
+        for a in d.get("areas", []) or []:
+            try:
+                parts = [("sub" if part.get("op") == "sub" else "add", [pt(q) for q in part["pts"]])
+                         for part in a.get("parts", [])]
+                kind = a.get("kind")
+                kind = "out" if kind == "keep_clear" else kind if kind in AREA_KINDS else "note"
+                if any(op == "add" and len(poly) >= 3 for op, poly in parts):
+                    n.areas.append(NoteArea(parts, kind, str(a.get("text", ""))[:MAX_NOTE_CHARS]))
+            except Exception:
+                pass
+        known = {"version", "fingerprint", "name", "arrows", "notes", "areas"}
         n.legacy = {k: v for k, v in d.items() if k not in known}
         return n
 
@@ -214,6 +263,35 @@ def arrow_tip(arrow: UpArrow, size: Tuple[int, int]) -> Tuple[float, float]:
     return arrow_shape(arrow, size)[3]
 
 
+def area_mask(area: NoteArea, size: Tuple[int, int]) -> Image.Image:
+    """The area as an L mask (255 inside) of an image of `size`."""
+    W, H = size
+    m = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(m)
+    for op, poly in area.parts:
+        if len(poly) >= 3:
+            d.polygon([(x * W, y * H) for x, y in poly], fill=255 if op == "add" else 0)
+    return m
+
+
+def areas_mask(notes: Optional[TemplateNotes], size: Tuple[int, int], kind: Optional[str] = None
+               ) -> Optional[Image.Image]:
+    """Union of the areas (of one kind, or all) as an L mask, or None when there are none."""
+    areas = [] if notes is None else [a for a in notes.areas if kind is None or a.kind == kind]
+    if not areas:
+        return None
+    out = Image.new("L", size, 0)
+    for a in areas:
+        out.paste(255, (0, 0), area_mask(a, size))
+    return out if out.getbbox() else None
+
+
+def area_label(index: int, area: NoteArea) -> str:
+    """'A1', 'A2 OUT OF BOUNDS' (note areas carry their text in the prompt line)."""
+    tag = AREA_KINDS.get(area.kind, AREA_KINDS["note"])[1]
+    return f"A{index + 1}" if area.kind == "note" else f"A{index + 1} {tag}"
+
+
 def wrap_note(text: str) -> List[str]:
     lines: List[str] = []
     for para in (text or "").strip().splitlines():
@@ -253,8 +331,10 @@ def draw_marks(guide: Image.Image, notes: Optional[TemplateNotes]) -> Image.Imag
         return guide
     out = guide.convert("RGB").copy()
     W, H = out.size
-    d = ImageDraw.Draw(out)
     edge = max(2, int(round(0.0016 * max(W, H))))
+    if notes.areas:
+        out = _draw_areas(out, notes, edge)
+    d = ImageDraw.Draw(out)
 
     for a in notes.arrows:
         shape = arrow_shape(a, (W, H))
@@ -279,6 +359,43 @@ def draw_marks(guide: Image.Image, notes: Optional[TemplateNotes]) -> Image.Imag
         y = min(max(0, n.pos[1] * H), max(0, H - bh))
         d.rectangle([x, y, x + bw, y + bh], fill=NOTE_FILL, outline=NOTE_EDGE, width=edge)
         d.multiline_text((x + pad - l, y + pad - t), text, font=f, fill=NOTE_TEXT, spacing=px // 4)
+    return out
+
+
+def _draw_areas(out: Image.Image, notes: TemplateNotes, edge: int) -> Image.Image:
+    """Every area outlined in its colour (out of bounds also lightly hatched) and labelled A1, A2, ..."""
+    from PIL import ImageChops, ImageFilter
+
+    W, H = out.size
+    for a in notes.areas:
+        m = area_mask(a, (W, H))
+        if not m.getbbox():
+            continue
+        colour = AREA_KINDS.get(a.kind, AREA_KINDS["note"])[0]
+        if a.kind == "out":
+            hatch = Image.new("L", (W, H), 0)
+            hd = ImageDraw.Draw(hatch)
+            step = max(12, int(0.012 * max(W, H)))
+            for x0 in range(-H, W, step):
+                hd.line([(x0, H), (x0 + H, 0)], fill=110, width=max(1, edge // 2))
+            out.paste(colour, (0, 0), ImageChops.multiply(hatch, m))
+        k = 2 * edge + 1
+        ring = ImageChops.subtract(m.filter(ImageFilter.MaxFilter(k)), m.filter(ImageFilter.MinFilter(k)))
+        out.paste(colour, (0, 0), ring)
+    d = ImageDraw.Draw(out)
+    px = max(12, int(round(NOTE_FONT * max(W, H))))
+    f = _font(px)
+    for i, a in enumerate(notes.areas):
+        l, t, r, b = a.bbox()
+        if r <= l:
+            continue
+        colour = AREA_KINDS.get(a.kind, AREA_KINDS["note"])[0]
+        label = area_label(i, a)
+        x, y = l * W + edge * 2, t * H + edge * 2
+        bl, bt, br, bb = d.textbbox((x, y), label, font=f)
+        d.rectangle([bl - edge * 2, bt - edge * 2, br + edge * 2, bb + edge * 2], fill=colour,
+                    outline=(0, 0, 0), width=edge)
+        d.text((x, y), label, font=f, fill=(0, 0, 0))
     return out
 
 
@@ -322,7 +439,8 @@ def describe_for_prompt(notes: Optional[TemplateNotes], content_box=(0.0, 0.0, 1
         f"{NOTES_HEADER} (guidance for you - NOT part of the design):",
         f"The user drew the marks below on {img} to explain the template. They are instructions, not artwork. Use "
         f"them to understand the car, then paint every panel as if the marks were not there: the returned image must "
-        f"not contain any arrow, note box, the word UP, or any of the note text, anywhere. Paint the panel's design "
+        f"not contain any arrow, note box, area outline, hatching, A1/A2 label, the word UP, or any of the note text, "
+        f"anywhere. Paint the panel's design "
         f"straight through the area the marks cover.",
     ]
     if notes.arrows:
@@ -340,6 +458,20 @@ def describe_for_prompt(notes: Optional[TemplateNotes], content_box=(0.0, 0.0, 1
         for i, n in enumerate(tn):
             text = " ".join(n.text.split())
             lines.append(f"  {i + 1}. (box at the {at(n.pos)}) \"{text}\"")
+    if notes.areas:
+        lines.append(
+            "- Coloured outlines labelled A1, A2, ... mark areas of the sheet; the outline shows exactly where each "
+            "area starts and stops. Cyan = the area's note applies inside the outline. Red, hatched, OUT OF BOUNDS = "
+            "keep painting the livery's base colours, stripes and pattern straight through it, but place NO "
+            "important elements there: no logos, sponsor names, race numbers, text, badges or feature graphics, "
+            "not even partly overlapping the outline. Put those elsewhere on the panel.")
+        for i, a in enumerate(notes.areas):
+            l, t, r, b = a.bbox()
+            kind = "OUT OF BOUNDS" if a.kind == "out" else "note area"
+            text = " ".join(a.text.split())
+            lines.append(f"  A{i + 1}. {kind}, centred at the {at(((l + r) / 2, (t + b) / 2))}, about "
+                         f"{100 * (r - l) * sx:.0f}% x {100 * (b - t) * sy:.0f}% of the sheet"
+                         + (f": \"{text}\"" if text else ""))
     return "\n".join(lines)
 
 

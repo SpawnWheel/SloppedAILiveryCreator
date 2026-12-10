@@ -88,7 +88,13 @@ class PromptEditorDialog(QDialog):
         roles_str = ", ".join(ref_roles) if ref_roles else "None"
         ref_info = f"🖼 <b>Reference Images ({ref_count}):</b> {roles_str}"
 
-        model_info = "⚡ <b>Target Model:</b> gemini-nano-banana-2.1 (Nano Banana 2.1 · thinking high · Google Web + Image Search · 4K, 1:1)"
+        from src.core.config import config
+        from src.utils.constants import DEFAULT_AI_MODEL
+
+        model = config.get("ai_model", DEFAULT_AI_MODEL)
+        thinking = str(config.get("ai_thinking_level", "MEDIUM") or "default").lower()
+        search = "logo search on" if config.get("ai_search_types") else "logo search off"
+        model_info = f"⚡ <b>Target Model:</b> {model} (thinking {thinking} · {search} · 4K)"
 
         for line in [wf_info, ref_info, model_info]:
             lbl = QLabel(line)

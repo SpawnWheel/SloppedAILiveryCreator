@@ -107,11 +107,14 @@ TEXCONV_DOWNLOAD_URL = (
 )
 
 # AI Models
-# Nano Banana 2.1 (gemini-nano-banana-2.1) is the main model: thinking levels minimal / medium / high, 1K-4K output,
-# and grounding with Google Web Search + Image Search. The older IDs stay as fallbacks if a key can't reach it.
-DEFAULT_AI_MODEL = "gemini-nano-banana-2.1"
+# Nano Banana 3 (gemini-nano-banana-3, Dec 2026) is the main model. It goes through the Interactions API (v1beta) -
+# see INTERACTIONS_AI_MODELS - which adds PNG output, transparent backgrounds and multi-turn editing that continues
+# the previous request (previous_interaction_id). Nano Banana 2.1 and the older IDs stay as fallbacks if a key
+# can't reach it (paid tier only); they use generate_content and every refinement starts from scratch.
+DEFAULT_AI_MODEL = "gemini-nano-banana-3"
 FALLBACK_AI_MODEL = "gemini-3-pro-image"
 AVAILABLE_AI_MODELS = [
+    "gemini-nano-banana-3",
     "gemini-nano-banana-2.1",
     "gemini-3.1-flash-image",
     "gemini-3-pro-image",
@@ -121,11 +124,20 @@ AVAILABLE_AI_MODELS = [
 ]
 # Models that were the default in earlier versions. A saved config still pointing at one of these is moved to
 # DEFAULT_AI_MODEL on load (a model the user picked on purpose that isn't in this list is left alone).
-PREVIOUS_DEFAULT_AI_MODELS = {"gemini-3.1-flash-image", "gemini-3.1-flash-image-preview", "gemini-2.5-flash-image"}
+PREVIOUS_DEFAULT_AI_MODELS = {"gemini-nano-banana-2.1", "gemini-3.1-flash-image", "gemini-3.1-flash-image-preview",
+                              "gemini-2.5-flash-image"}
+# Models sent through the Interactions API (client.interactions.create on v1beta) instead of generate_content.
+# PNG output is v1beta-only (v1 answers 400 "image/png ... available in v1beta" - checked 9 Dec 2026).
+INTERACTIONS_AI_MODELS = {"gemini-nano-banana-3"}
 
 # Google Search grounding for image requests (config key `ai_search_types`): "web" = Google Web Search,
-# "image" = Google Image Search (Nano Banana 2.1 / Gemini 3.1 Flash Image only). [] = no search tool.
-DEFAULT_SEARCH_TYPES = ["web", "image"]
+# "image" = Google Image Search (Nano Banana 3 / 2.1 / Gemini 3.1 Flash Image). [] = no search tool.
+# Off by default since 10 Dec 2026 (it roughly doubles the time per request); the "Look up real logos" tick box
+# turns it on (SEARCH_ON_TYPES).
+DEFAULT_SEARCH_TYPES: list = []
+SEARCH_ON_TYPES = ["web", "image"]
+# Bumped when AI defaults change for settings the app has no UI for: saved configs get the new defaults once.
+AI_DEFAULTS_VERSION = 2
 
 
 # Auto-discovery for AMS2 Overrides Path across Steam libraries and Documents

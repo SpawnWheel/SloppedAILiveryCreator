@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap
@@ -166,6 +166,7 @@ class GenerationWorker(QThread):
 
     finished = Signal(object, str)  # (PIL.Image, template-fit report)
     error = Signal(str)
+    progress = Signal(str)          # status text for a second step (out-of-bounds clean-up)
 
     def __init__(
         self,
@@ -183,6 +184,7 @@ class GenerationWorker(QThread):
         self.prompt = prompt
         self.system_instruction = system_instruction
         self.target_resolution = target_resolution
+        self.interaction_id: Optional[str] = None  # Nano Banana 3 request that made the result
 
     def run(self):
         try:
@@ -193,13 +195,216 @@ class GenerationWorker(QThread):
                 system_instruction=self.system_instruction,
                 target_resolution=self.target_resolution,
             )
+            self.interaction_id = self.ai_engine.last_interaction_id
             img, report = fit_to_template(img, self.wireframe)
             notes = list(getattr(self.ai_engine, "last_notes", []) or [])
+            img, cleaned = clean_out_of_bounds(self.ai_engine, img, self.wireframe, self.progress.emit)
+            self.ai_engine.last_interaction_id = self.interaction_id   # refinements continue from the livery
+            if cleaned:
+                notes.append(cleaned)
             if notes:
                 report = "; ".join([report] + notes) if report else "; ".join(notes)
             self.finished.emit(img, report)
         except Exception as e:
             self.error.emit(str(e))
+
+
+OUT_OF_BOUNDS_GUIDE = (
+    "The extra image is the picture as it was, with the OUT OF BOUNDS zone hatched and outlined in red. In the main "
+    "picture that zone has already been blanked out, so any logo, number or text that crossed into it now looks cut "
+    "off - the extra image shows it whole. The red marks are a guide only - never paint them.")
+OUT_OF_BOUNDS_EDIT = (
+    "The red OUT OF BOUNDS zone ({where}) must end up with NO logo, sponsor name, race number, text or badge in it - "
+    "not even a small part.\n"
+    "Any such element that lies in the zone or crosses into it (it looks cut off at the blanked zone) must be "
+    "REFITTED, not cut: redraw the whole element, complete and identical in design, wording, colours and style, made "
+    "smaller and/or moved along the panel so it sits entirely outside the red zone with a clear gap from it. Example: "
+    "a race number half inside the zone becomes a slightly smaller, complete number placed next to the zone. Make "
+    "room by moving neighbouring elements a little if needed. Never crop an element at the zone's edge and never "
+    "leave a fragment of one behind.\n"
+    "Then paint the zone, and any space the elements left, with the surrounding base paint, stripes and pattern so "
+    "the design continues seamlessly.\n"
+    "Elements that don't touch the zone keep their exact size, place and look. If nothing touches the zone, return "
+    "the picture unchanged.\n"
+    "Before answering, check the red zone once more: if any part of a logo, number or letter is inside it, fix it.")
+OUT_OF_BOUNDS_CROP = 0.25     # close-up around each zone (fraction of the sheet's long side); elements refit in it
+
+
+def out_of_bounds_regions(notes, wireframe: Optional[Image.Image], size: Tuple[int, int]) -> list:
+    """
+    One (zone, editable, parts) per group of nearby out-of-bounds areas, for the double-check (parts = each area's
+    own mask, so the prompt can say where each one is). zone = the areas;
+    editable = the zone plus the whole template panels it lies on, within a close-up square round it
+    (OUT_OF_BOUNDS_CROP), so an element crossing into the zone - even a long sponsor name - can be shrunk or moved
+    whole instead of cut. Areas whose close-ups overlap share one pair. Empty when there are no such areas.
+    """
+    from src.core import template_notes as tn
+
+    W, H = size
+    side = int(OUT_OF_BOUNDS_CROP * max(W, H))
+    groups = []                                       # [box, [areas]]
+    for a in (notes.areas_of("out") if notes is not None else []):
+        m = tn.area_mask(a, size)
+        bb = m.getbbox()
+        if bb is None:
+            continue
+        cx, cy = (bb[0] + bb[2]) // 2, (bb[1] + bb[3]) // 2
+        half = max(side, bb[2] - bb[0], bb[3] - bb[1]) // 2
+        box = [max(0, cx - half), max(0, cy - half), min(W, cx + half), min(H, cy + half)]
+        for g in groups:
+            if box[0] < g[0][2] and g[0][0] < box[2] and box[1] < g[0][3] and g[0][1] < box[3]:
+                g[0] = [min(g[0][0], box[0]), min(g[0][1], box[1]), max(g[0][2], box[2]), max(g[0][3], box[3])]
+                g[1].append(m)
+                break
+        else:
+            groups.append([box, [m]])
+
+    labels = ids = None
+    if wireframe is not None and groups:
+        try:
+            from src.core import template_fit
+
+            an = template_fit.analyse_template(wireframe)
+            if an is not None and an.labels is not None:
+                labels = np.asarray(Image.fromarray(an.labels.astype(np.int32)).resize(size, Image.Resampling.NEAREST))
+                ids = set(int(i) for i in an.panel_ids)
+        except Exception as e:
+            print(f"[OutOfBounds] panel mask skipped: {e}")
+
+    out = []
+    for box, masks in groups:
+        zone = np.zeros((H, W), np.uint8)
+        for m in masks:
+            zone = np.maximum(zone, np.asarray(m))
+        crop = np.zeros((H, W), bool)
+        crop[box[1]:box[3], box[0]:box[2]] = True
+        if labels is not None:
+            touched = [i for i in np.unique(labels[zone > 0]) if int(i) in ids]
+            room = np.isin(labels, touched) & crop
+        else:
+            room = crop
+        editable = np.where(room | (zone > 0), 255, 0).astype(np.uint8)
+        out.append((Image.fromarray(zone, "L"), Image.fromarray(editable, "L"), masks))
+    return out
+
+
+def out_of_bounds_guide(img: Image.Image, zone: Image.Image) -> Image.Image:
+    """The livery with the zone hatched and outlined in red (what the model is told to keep elements out of)."""
+    from PIL import ImageChops, ImageDraw, ImageFilter
+
+    W, H = img.size
+    out = img.convert("RGB").copy()
+    hatch = Image.new("L", (W, H), 0)
+    d = ImageDraw.Draw(hatch)
+    step = max(12, int(0.012 * max(W, H)))
+    for x0 in range(-H, W, step):
+        d.line([(x0, H), (x0 + H, 0)], fill=150, width=max(2, step // 6))
+    red = (255, 30, 30)
+    out.paste(red, (0, 0), ImageChops.multiply(hatch, zone))
+    e = max(3, int(0.002 * max(W, H))) * 2 + 1
+    out.paste(red, (0, 0), ImageChops.subtract(zone.filter(ImageFilter.MaxFilter(e)), zone))
+    return out
+
+
+def blank_zone(img: Image.Image, zone: Image.Image) -> Image.Image:
+    """The zone filled in from the paint around it (inpainted at ~1K), so elements crossing it look cut off."""
+    import cv2
+
+    W, H = img.size
+    k = max(1, max(W, H) // 1024)
+    small = np.asarray(img.convert("RGB").resize((W // k, H // k), Image.Resampling.BILINEAR))
+    m = np.asarray(zone.resize((W // k, H // k), Image.Resampling.NEAREST))
+    m = cv2.dilate(m, np.ones((5, 5), np.uint8))       # take the element's outline too
+    filled = Image.fromarray(cv2.inpaint(small, m, 6, cv2.INPAINT_TELEA)).resize((W, H), Image.Resampling.BILINEAR)
+    out = img.convert("RGBA").copy()
+    grown = zone.filter(ImageFilter.MaxFilter(4 * k + 1))
+    out.paste(filled, (0, 0), grown)
+    return out
+
+
+def zone_position_text(parts: list, editable: Image.Image) -> str:
+    """Where each zone part is in the picture refine_areas will send (its crop round `editable`), in words."""
+    box, _ = AIEngine.area_edit_box(editable, editable.size, AIEngine.MASK_EDIT_MAX, AIEngine.MASK_EDIT_MIN)
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    pct = lambda v, o, n: int(round(100 * min(max((v - o) / n, 0), 1)))  # noqa: E731
+    room = np.asarray(editable) > 0
+    ys, xs = np.nonzero(room[box[1]:box[3], box[0]:box[2]])
+    where = []
+    for m in parts:
+        zl, zt, zr, zb = m.getbbox()
+        text = (f"x {pct(zl, box[0], bw)}-{pct(zr, box[0], bw)}% from the left, "
+                f"y {pct(zt, box[1], bh)}-{pct(zb, box[1], bh)}% from the top of the picture")
+        if len(xs):   # which way the free paint is: move elements that way
+            zx, zy = (zl + zr) / 2 - box[0], (zt + zb) / 2 - box[1]
+            dx, dy = float(xs.mean() - zx), float(ys.mean() - zy)
+            way = ("to the right" if dx > 0 else "to the left") if abs(dx) >= abs(dy) else (
+                "downwards" if dy > 0 else "upwards")
+            text += f" (the free space is {way} of it - move elements {way}, away from it)"
+        where.append(text)
+    if len(where) == 1:
+        return where[0]
+    return f"{len(where)} separate parts: " + "; ".join(f"part {i + 1} at {w}" for i, w in enumerate(where))
+
+
+def clean_out_of_bounds(engine: AIEngine, img: Image.Image, wireframe: Optional[Image.Image],
+                        progress=None) -> Tuple[Image.Image, str]:
+    """
+    Template Notes "out of bounds" areas, when the Template Notes tick box is on (config out_of_bounds_cleanup):
+    after a generation, logos / numbers / text the model put in or across them are refitted (shrunk or moved, whole)
+    with masked Nano Banana 3 edits - one close-up per group of nearby areas, sent in parallel. Only the panels
+    round each zone can change. Returns (image, report note); the image is unchanged when it's off, there are no
+    such areas, the model can't do mask edits, or every edit fails (a generation is never lost to it).
+    """
+    if wireframe is None or not config.get("out_of_bounds_cleanup", False):
+        return img, ""
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+
+        from src.core import template_notes as tn
+
+        notes = tn.load_notes(wireframe)
+        work = img.convert("RGBA")      # fully loaded once - the edits below read it from several threads
+        regions = out_of_bounds_regions(notes, wireframe, work.size)
+        if not regions:
+            return img, ""
+        areas = notes.areas_of("out")
+        extra = [f"About the zone: {' '.join(a.text.split())}" for a in areas if a.text.strip()]
+        plural = "s" if len(areas) != 1 else ""
+        if progress:
+            progress(f"Refitting logos around {len(areas)} out-of-bounds area{plural}...")
+
+        def edit(region):
+            zone, editable, parts = region
+            text = "\n".join([OUT_OF_BOUNDS_EDIT.format(where=zone_position_text(parts, editable))] + extra)
+            # Live tests (10 Dec 2026, MCR2000): long sponsor names crossing the zone come back whole, smaller and
+            # clear of it; a race number at the zone comes back whole (no longer cut in half) but the model won't move
+            # it off the zone. Leaving the zone out of the mask made it change nothing at all, so it stays in.
+            # The blanked copy differs from img only inside the zone (inside `editable`), so everything outside
+            # `editable` stays exactly as in img.
+            return engine.refine_areas(blank_zone(work, zone), editable, text,
+                                       area_guide=out_of_bounds_guide(work, zone), guide_text=OUT_OF_BOUNDS_GUIDE)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(regions))) as pool:
+            futures = [pool.submit(edit, r) for r in regions]
+        out, done, errors = work, 0, []
+        for (zone, editable, _parts), fut in zip(regions, futures):
+            try:
+                res = fut.result()
+            except Exception as e:
+                errors.append(str(e)[:80])
+                continue
+            # each edit only changed its own region (plus refine_areas' 2 px feather, kept by the grown mask)
+            out = Image.composite(res.convert("RGBA"), out, editable.filter(ImageFilter.MaxFilter(7)))
+            done += 1
+        if not done:
+            raise RuntimeError(errors[0] if errors else "no result")
+        note = f"logos refitted around {len(areas)} out-of-bounds area{plural}"
+        if errors:
+            note += f" ({len(errors)} of {len(regions)} edits failed: {errors[0]})"
+        return out, note
+    except Exception as e:
+        print(f"[OutOfBounds] skipped: {e}")
+        return img, f"out-of-bounds clean-up skipped ({str(e)[:80]})"
 
 
 def fit_to_template(img: Image.Image, wireframe: Optional[Image.Image],
@@ -280,9 +485,12 @@ class RefinementWorker(QThread):
         finish: str,
         iteration: int = 2,
         target_resolution: int = 4096,
+        previous_interaction_id: Optional[str] = None,
     ):
         super().__init__()
         self.ai_engine = ai_engine
+        self.previous_interaction_id = previous_interaction_id
+        self.interaction_id: Optional[str] = None  # Nano Banana 3 request that made the result
         self.current_livery = current_livery
         self.annotated_livery = annotated_livery
         self.notes = notes
@@ -303,7 +511,9 @@ class RefinementWorker(QThread):
                     references=self.references,
                     finish=self.finish,
                     target_resolution=self.target_resolution,
+                    previous_interaction_id=self.previous_interaction_id,
                 )
+                self.interaction_id = self.ai_engine.last_interaction_id
             else:
                 img = self.ai_engine.refine_mock_livery(
                     current_livery=self.current_livery,
@@ -315,6 +525,42 @@ class RefinementWorker(QThread):
                 )
             img, report = fit_to_template(img, self.wireframe, previous=self.current_livery)
             self.finished.emit(img, report)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class AreaEditWorker(QThread):
+    """Background worker for a lasso area edit (Nano Banana 3 mask): only the marked areas are repainted."""
+
+    finished = Signal(object, str)  # (PIL.Image, status note)
+    error = Signal(str)
+
+    def __init__(self, ai_engine: AIEngine, current_livery: Image.Image, mask: Image.Image,
+                 guide: Optional[Image.Image], area_count: int, notes: str,
+                 previous_interaction_id: Optional[str] = None):
+        super().__init__()
+        self.ai_engine = ai_engine
+        self.current_livery = current_livery
+        self.mask = mask
+        self.guide = guide
+        self.area_count = area_count
+        self.notes = notes
+        self.previous_interaction_id = previous_interaction_id
+        self.interaction_id: Optional[str] = None
+
+    def run(self):
+        try:
+            img = self.ai_engine.refine_areas(
+                self.current_livery, self.mask, self.notes, area_guide=self.guide, area_count=self.area_count,
+                previous_interaction_id=self.previous_interaction_id)
+            self.interaction_id = self.ai_engine.last_interaction_id
+            scale = getattr(self.ai_engine, "last_area_scale", 1.0)
+            n = self.area_count
+            note = f"{n} area{'s' if n > 1 else ''} repainted, rest untouched"
+            if scale < 0.99:
+                note += (f" (edited at {scale:.0%} resolution - the areas are spread wide; mark areas closer "
+                         "together for full detail)")
+            self.finished.emit(img, note)
         except Exception as e:
             self.error.emit(str(e))
 
@@ -1168,8 +1414,10 @@ class MainWindow(QMainWindow):
             system_instruction=effective_sys_instruction,
             target_resolution=4096,
         )
-        self._gen_worker.finished.connect(self._on_generation_finished)
+        self._gen_worker.finished.connect(
+            lambda img, rep, w=self._gen_worker: self._on_generation_finished(img, rep, w.interaction_id))
         self._gen_worker.error.connect(self._on_generation_error)
+        self._gen_worker.progress.connect(self.status_bar.show_busy)
         self._gen_worker.start()
 
     # ==========================================================================
@@ -1244,9 +1492,9 @@ class MainWindow(QMainWindow):
         if dialog is not None:
             dialog.accept()
 
-    def _on_generation_finished(self, image: Image.Image, report: str = ""):
+    def _on_generation_finished(self, image: Image.Image, report: str = "", interaction_id: Optional[str] = None):
         self._set_busy(False)
-        self.preview_panel.set_generated_image(image, is_refinement=False)
+        self.preview_panel.set_generated_image(image, is_refinement=False, interaction_id=interaction_id)
         self.wheels_panel.refresh_palette()
         w, h = image.size
         extra = f" — {report}" if report else ""
@@ -1308,6 +1556,28 @@ class MainWindow(QMainWindow):
                 return
 
         active_model = config.get("ai_model", DEFAULT_AI_MODEL)
+        rev = self.preview_panel.current_revision()
+
+        canvas = self.preview_panel.canvas
+        if canvas.has_areas():
+            if not notes.strip():
+                QMessageBox.information(
+                    self, "Describe the change",
+                    "Write in the notes box what should change in the marked area(s).\n"
+                    "With several areas, use their numbers, e.g. '1: change the number to 44   2: add a white star'.")
+                return
+            n = canvas.area_count()
+            self._set_busy(True, f"Refining {n} area{'s' if n > 1 else ''} with {active_model}...")
+            self._area_worker = AreaEditWorker(
+                self.ai_engine, curr_livery, canvas.get_area_mask(), canvas.get_area_guide(), n, notes,
+                previous_interaction_id=rev.interaction_id if rev is not None else None)
+            self._area_worker.finished.connect(
+                lambda img, rep, n=notes, w=self._area_worker: self._on_refinement_finished(img, n, rep,
+                                                                                           w.interaction_id))
+            self._area_worker.error.connect(self._on_refinement_error)
+            self._area_worker.start()
+            return
+
         self._set_busy(True, f"Refining Livery with {active_model}...")
 
         iteration = len(self.preview_panel.revisions) + 1
@@ -1321,14 +1591,18 @@ class MainWindow(QMainWindow):
             finish=finish,
             iteration=iteration,
             target_resolution=4096,
+            previous_interaction_id=rev.interaction_id if rev is not None else None,
         )
-        self._refine_worker.finished.connect(lambda img, rep, n=notes: self._on_refinement_finished(img, n, rep))
+        self._refine_worker.finished.connect(
+            lambda img, rep, n=notes, w=self._refine_worker: self._on_refinement_finished(img, n, rep,
+                                                                                         w.interaction_id))
         self._refine_worker.error.connect(self._on_refinement_error)
         self._refine_worker.start()
 
-    def _on_refinement_finished(self, image: Image.Image, notes: str, report: str = ""):
+    def _on_refinement_finished(self, image: Image.Image, notes: str, report: str = "",
+                                interaction_id: Optional[str] = None):
         self._set_busy(False)
-        self.preview_panel.set_generated_image(image, is_refinement=True, notes=notes)
+        self.preview_panel.set_generated_image(image, is_refinement=True, notes=notes, interaction_id=interaction_id)
         rev_count = len(self.preview_panel.revisions)
         extra = f" — {report}" if report else ""
         self.status_bar.show_info(f"Livery refined (Revision {rev_count}){extra}")

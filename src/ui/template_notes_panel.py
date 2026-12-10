@@ -3,6 +3,8 @@ Template Notes tab: guide marks for the AI, saved per template.
 
   * "This way up" arrow - drag it from the sidebar onto a panel; drag the round handle at its tip to turn it.
   * Note               - drag it onto the sheet and type a short note.
+  * Area (lasso)       - draw round a region: a note area, or "out of bounds" (paint continues, no logos/numbers).
+                         Drag = new area, Shift+drag = add to the selected area, Alt+drag = cut out of it.
 
 Both are drawn onto Image 1 when the livery is generated, and the prompt tells the model to use them as guidance
 only - never to paint them into the result (see src/core/template_notes.py).
@@ -16,12 +18,14 @@ from typing import Optional, Tuple
 import numpy as np
 from PIL import Image
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QThread, Signal
-from PySide6.QtGui import (QColor, QDrag, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
+from PySide6.QtGui import (QBrush, QColor, QDrag, QFont, QFontMetricsF, QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
                            QTransform)
-from PySide6.QtWidgets import (QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
-                               QPlainTextEdit, QPushButton, QScrollArea, QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+                               QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea,
+                               QSplitter, QVBoxLayout, QWidget)
 
 from src.core import template_notes as tn
+from src.core.config import config
 from src.ui.editor.theme import ACCENT, BORDER, EDITOR_QSS, PANEL, PASTEBOARD, TEXT, TEXT_DIM
 from src.ui.qt_image import pil_to_qimage
 
@@ -134,12 +138,15 @@ class MarkTile(QFrame):
 # ----------------------------------------------------------------------------------------------
 
 class NotesCanvas(QWidget):
-    """The template's layout map with the arrows and notes on top. Selection is ("arrow" | "note", index)."""
+    """The template's layout map with the arrows, notes and areas on top.
+    Selection is ("arrow" | "note" | "area", index)."""
 
     changed = Signal()                 # something moved / turned / was added or deleted
     selectionChanged = Signal()
     dropped = Signal(str, float, float)   # kind, fraction x, y
     editNoteRequested = Signal(int)
+    editAreaRequested = Signal(int)
+    lassoModeChanged = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -163,6 +170,60 @@ class NotesCanvas(QWidget):
         self._panel_paths: dict = {}
         self._note_rects: list = []                 # image-px QRectF per note (from the last paint)
         self._message = "Load a template in the AI Generation tab."
+        self.lasso_mode = False
+        self.new_area_kind = "note"
+        self._lasso: list = []                      # image-px points of the lasso being drawn
+        self._lasso_op = "new"                      # new | add | sub
+
+    # ------------------------------------------------------------------ lasso
+    def set_lasso_mode(self, on: bool) -> None:
+        on = bool(on) and self.pix is not None
+        if on != self.lasso_mode:
+            self.lasso_mode = on
+            self._lasso = []
+            self.setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.ArrowCursor)
+            self.lassoModeChanged.emit(on)
+            self.update()
+
+    def area_path(self, area: tn.NoteArea) -> QPainterPath:
+        """The area in image px ("add" polygons united, "sub" polygons cut out, in order)."""
+        W, H = self.img_size
+        path = QPainterPath()
+        path.setFillRule(Qt.FillRule.WindingFill)
+        for op, poly in area.parts:
+            if len(poly) < 3:
+                continue
+            q = QPainterPath()
+            q.addPolygon(QPolygonF([QPointF(x * W, y * H) for x, y in poly]))
+            q.closeSubpath()
+            path = path.united(q) if op == "add" else path.subtracted(q)
+        return path
+
+    def _finish_lasso(self) -> None:
+        pts, op, self._lasso = self._lasso, self._lasso_op, []
+        if self.notes is None or len(pts) < 3:
+            return
+        poly = QPolygonF(pts)
+        br = poly.boundingRect()
+        if br.width() * self._scale < 6 or br.height() * self._scale < 6:   # a click, not a lasso
+            return
+        W, H = self.img_size
+        frac = [(float(np.clip(q.x() / W, 0, 1)), float(np.clip(q.y() / H, 0, 1))) for q in pts]
+        sel = self.sel if self.sel and self.sel[0] == "area" and self.sel[1] < len(self.notes.areas) else None
+        if op in ("add", "sub") and sel is not None:
+            self.notes.areas[sel[1]].parts.append(("add" if op == "add" else "sub", frac))
+            if self.area_path(self.notes.areas[sel[1]]).isEmpty():   # cut away completely
+                self.delete_selected()
+                return
+            self.changed.emit()
+            self.update()
+            return
+        if op == "sub":
+            return                                                   # nothing selected to cut from
+        self.notes.areas.append(tn.NoteArea([("add", frac)], self.new_area_kind, ""))
+        self.select(("area", len(self.notes.areas) - 1))
+        self.changed.emit()
+        self.editAreaRequested.emit(len(self.notes.areas) - 1)
 
     # ------------------------------------------------------------------ data
     def set_image(self, img: Optional[Image.Image]) -> None:
@@ -269,6 +330,11 @@ class NotesCanvas(QWidget):
         for i in range(len(self.notes.arrows) - 1, -1, -1):
             if self._arrow_poly(self.notes.arrows[i]).containsPoint(ip, Qt.FillRule.OddEvenFill):
                 return ("arrow", i, "body")
+        hits = [i for i, a in enumerate(self.notes.areas) if self.area_path(a).contains(ip)]
+        if hits:   # the smallest area under the point, so one drawn inside another can still be picked
+            i = min(hits, key=lambda j: (lambda b: b.width() * b.height())(self.area_path(self.notes.areas[j])
+                                                                            .boundingRect()))
+            return ("area", i, "body")
         return None
 
     # ------------------------------------------------------------------ drag and drop from the sidebar
@@ -298,6 +364,7 @@ class NotesCanvas(QWidget):
         self._hover_panel = -1
         e.acceptProposedAction()
         if 0 <= fx <= 1 and 0 <= fy <= 1:
+            self.set_lasso_mode(False)            # placing an arrow / note: back to the select tool
             self.dropped.emit(kind, fx, fy)
         self.setFocus()
 
@@ -315,6 +382,13 @@ class NotesCanvas(QWidget):
             return
         if e.button() != Qt.MouseButton.LeftButton:
             return
+        if self.lasso_mode and self.notes is not None:
+            mods = e.modifiers()
+            self._lasso_op = ("add" if mods & Qt.KeyboardModifier.ShiftModifier else
+                              "sub" if mods & Qt.KeyboardModifier.AltModifier else "new")
+            self._lasso = [self.to_img(e.position())]
+            self._drag_mode = "lasso"
+            return
         hit = self._hit(self.to_img(e.position()))
         if hit is None:
             self.select(None)
@@ -323,11 +397,20 @@ class NotesCanvas(QWidget):
         self.select((kind, idx))
         self._drag_mode = "rotate" if part == "tip" else "move"
         self._drag_from = e.position()
-        item = self.notes.arrows[idx] if kind == "arrow" else self.notes.notes[idx]
-        self._drag_orig = tuple(item.pos)
+        if kind == "area":
+            self._drag_orig = self.notes.areas[idx]
+        else:
+            item = self.notes.arrows[idx] if kind == "arrow" else self.notes.notes[idx]
+            self._drag_orig = tuple(item.pos)
         self._moved = False
 
     def mouseMoveEvent(self, e):
+        if self._drag_mode == "lasso":
+            ip = self.to_img(e.position())
+            if not self._lasso or (ip - self._lasso[-1]).manhattanLength() * self._scale >= 2:
+                self._lasso.append(ip)
+                self.update()
+            return
         if self._drag_mode == "pan":
             self._offset = self._drag_orig + (e.position() - self._drag_from)
             self._user_view = True
@@ -336,7 +419,10 @@ class NotesCanvas(QWidget):
         if self._drag_mode in ("move", "rotate") and self.sel and self.notes is not None:
             kind, idx = self.sel
             W, H = self.img_size
-            if self._drag_mode == "move":
+            if self._drag_mode == "move" and kind == "area":
+                d = (e.position() - self._drag_from) / self._scale
+                self.notes.areas[idx] = self._drag_orig.moved(d.x() / W, d.y() / H)
+            elif self._drag_mode == "move":
                 d = (e.position() - self._drag_from) / self._scale
                 pos = (float(np.clip(self._drag_orig[0] + d.x() / W, 0, 1)),
                        float(np.clip(self._drag_orig[1] + d.y() / H, 0, 1)))
@@ -355,6 +441,9 @@ class NotesCanvas(QWidget):
             self._moved = True
             self.update()
             return
+        if self.lasso_mode:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
         hit = self._hit(self.to_img(e.position())) if self.pix is not None else None
         if hit is None:
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -366,8 +455,17 @@ class NotesCanvas(QWidget):
     def mouseReleaseEvent(self, e):
         mode, self._drag_mode = self._drag_mode, None
         self._hover_panel = -1
-        if mode == "pan":
-            self.setCursor(Qt.CursorShape.ArrowCursor)
+        if mode == "lasso":
+            br = QPolygonF(self._lasso).boundingRect() if self._lasso else QRectF()
+            if len(self._lasso) < 3 or max(br.width(), br.height()) * self._scale < 8:
+                # a click (or a wobbly one) in lasso mode picks the area / arrow / note under it
+                self._lasso = []
+                hit = self._hit(self.to_img(e.position()))
+                self.select((hit[0], hit[1]) if hit else None)
+            else:
+                self._finish_lasso()
+        elif mode == "pan":
+            self.setCursor(Qt.CursorShape.CrossCursor if self.lasso_mode else Qt.CursorShape.ArrowCursor)
         elif mode in ("move", "rotate") and self._moved:
             self.changed.emit()
         self.update()
@@ -378,12 +476,21 @@ class NotesCanvas(QWidget):
             if hit and hit[0] == "note":
                 self.editNoteRequested.emit(hit[1])
                 return
+            if hit and hit[0] == "area":
+                self.editAreaRequested.emit(hit[1])
+                return
             if hit is None:
                 self._user_view = False
                 self._fit()
                 self.update()
 
     def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_L and self.notes is not None:
+            self.set_lasso_mode(not self.lasso_mode)
+            return
+        if e.key() in (Qt.Key.Key_Escape, Qt.Key.Key_V) and self.lasso_mode:
+            self.set_lasso_mode(False)
+            return
         if self.notes is None or not self.sel:
             return super().keyPressEvent(e)
         kind, idx = self.sel
@@ -399,6 +506,8 @@ class NotesCanvas(QWidget):
             self.resize_selected(1.2)
         elif kind == "note" and k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
             self.editNoteRequested.emit(idx)
+        elif kind == "area" and k in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
+            self.editAreaRequested.emit(idx)
         elif k == Qt.Key.Key_Escape:
             self.select(None)
         else:
@@ -428,7 +537,7 @@ class NotesCanvas(QWidget):
         if self.notes is None or not self.sel:
             return
         kind, idx = self.sel
-        items = self.notes.arrows if kind == "arrow" else self.notes.notes
+        items = {"arrow": self.notes.arrows, "note": self.notes.notes, "area": self.notes.areas}[kind]
         if 0 <= idx < len(items):
             del items[idx]
             self.select(None)
@@ -461,6 +570,7 @@ class NotesCanvas(QWidget):
         self._note_rects = []
         notes = self.notes
         if notes is not None:
+            self._paint_areas(p, notes, lw, edge)
             # arrows
             for i, a in enumerate(notes.arrows):
                 poly = self._arrow_poly(a)
@@ -518,14 +628,68 @@ class NotesCanvas(QWidget):
                 p.setPen(QColor(0, 0, 0, 140) if empty else _qc(tn.NOTE_TEXT))
                 for k, s in enumerate(lines):
                     p.drawText(QPointF(x + pad, y + pad + fm.ascent() + k * line_h), s)
+        if self._lasso:
+            path = QPainterPath()
+            path.addPolygon(QPolygonF(self._lasso))
+            path.closeSubpath()
+            colour = QColor(255, 255, 255) if self._lasso_op != "sub" else QColor(255, 90, 90)
+            p.setBrush(QColor(colour.red(), colour.green(), colour.blue(), 40))
+            p.setPen(QPen(QColor(0, 0, 0), 3 * lw))
+            p.drawPath(path)
+            p.setPen(QPen(colour, 1.5 * lw, Qt.PenStyle.DashLine))
+            p.drawPath(path)
         p.restore()
 
-        hint = ("Drag the arrow or note from the right onto the template · drag to move · drag the white handle to "
-                "turn an arrow (Shift = free angle) · R = turn 90° · Del = delete · wheel = zoom · Ctrl+drag = pan")
+        if self.lasso_mode:
+            hint = ("AREA LASSO: drag round a region = new area · Shift+drag = add to the selected area · Alt+drag = "
+                    "cut out of it · click = select · V / Esc = Select tool (to move things) · wheel = zoom · Ctrl+drag = pan")
+        else:
+            hint = ("Drag the arrow or note from the right onto the template · drag to move · drag the white handle "
+                    "to turn an arrow (Shift = free angle) · R = turn 90° · L = Lasso tool · Del = delete · "
+                    "wheel = zoom · Ctrl+drag = pan")
         p.setPen(QColor(TEXT))
         p.fillRect(QRectF(0, self.height() - 22, self.width(), 22), QColor(20, 21, 24, 220))
         p.drawText(QRectF(8, self.height() - 22, self.width() - 16, 22),
                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, hint)
+
+    def _paint_areas(self, p: QPainter, notes: tn.TemplateNotes, lw: float, edge: float) -> None:
+        """Same look as template_notes._draw_areas (outline + label), plus a light fill so they're easy to grab."""
+        W, H = self.img_size
+        px = max(12.0, round(tn.NOTE_FONT * max(W, H)))
+        f = QFont("Arial")
+        f.setBold(True)
+        f.setPixelSize(int(px))
+        fm = QFontMetricsF(f)
+        for i, a in enumerate(notes.areas):
+            path = self.area_path(a)
+            if path.isEmpty():
+                continue
+            rgb = tn.AREA_KINDS.get(a.kind, tn.AREA_KINDS["note"])[0]
+            selected = self.sel == ("area", i)
+            if selected:
+                p.setPen(QPen(QColor(255, 255, 255), edge + 6 * lw))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawPath(path)
+            p.setPen(QPen(_qc(rgb), edge))
+            p.setBrush(_qc(rgb, 70 if selected else 45))
+            p.drawPath(path)
+            if a.kind == "out":
+                p.save()
+                p.setClipPath(path, Qt.ClipOperation.IntersectClip)
+                p.setBrush(QBrush(_qc(rgb, 120), Qt.BrushStyle.BDiagPattern))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawPath(path)
+                p.restore()
+            label = tn.area_label(i, a)
+            br = path.boundingRect()
+            pad = edge * 2
+            box = QRectF(br.left() + pad, br.top() + pad, fm.horizontalAdvance(label) + 2 * pad, fm.height() + pad)
+            p.setFont(f)
+            p.setPen(QPen(QColor(0, 0, 0), edge))
+            p.setBrush(_qc(rgb))
+            p.drawRect(box)
+            p.setPen(QColor(0, 0, 0))
+            p.drawText(QPointF(box.left() + pad, box.top() + pad / 2 + fm.ascent()), label)
 
     @staticmethod
     def _outlined_text(p: QPainter, centre: QPointF, text: str, px: float, colour: QColor, edge: float) -> None:
@@ -623,6 +787,8 @@ class TemplateNotesPanel(QWidget):
         self.canvas.selectionChanged.connect(self._on_selection)
         self.canvas.dropped.connect(self._add)
         self.canvas.editNoteRequested.connect(self._edit_note)
+        self.canvas.editAreaRequested.connect(self._edit_area)
+        self.canvas.lassoModeChanged.connect(self._on_lasso_mode)
         root.addWidget(self.canvas, 1)
 
         side = QWidget()
@@ -638,14 +804,55 @@ class TemplateNotesPanel(QWidget):
         self.lbl_status = _hint("Load the car's template in the AI Generation tab. Notes are saved per template.")
         sl.addWidget(self.lbl_status)
 
+        sl.addWidget(_step("Tool"))
+        tools = QHBoxLayout()
+        tools.setSpacing(4)
+        self.btn_select = QPushButton("↖ Select")
+        self.btn_select.setToolTip("Select (V / Esc): click an arrow, note or area to select it, drag to move it")
+        self.btn_lasso = QPushButton("⭕ Lasso area")
+        self.btn_lasso.setToolTip("Lasso (L): drag round a region of the template to make an area.\n"
+                                  "Shift+drag adds to the selected area, Alt+drag cuts out of it.\n"
+                                  "A click still selects what's under it.")
+        self.tool_group = QButtonGroup(self)
+        for b in (self.btn_select, self.btn_lasso):
+            b.setCheckable(True)
+            self.tool_group.addButton(b)
+            tools.addWidget(b, 1)
+        self.btn_select.setChecked(True)
+        self.btn_lasso.toggled.connect(self.canvas.set_lasso_mode)
+        sl.addLayout(tools)
+
         sl.addWidget(_step("Drag onto the template"))
         self.tile_arrow = MarkTile("arrow", "This way up", "Drop on a panel, point it at the top of that part")
         self.tile_note = MarkTile("note", "Note", "A short note for the AI about that area")
         for t in (self.tile_arrow, self.tile_note):
             t.clicked.connect(lambda kind: self._add(kind, *self.canvas.view_centre()))
             sl.addWidget(t)
-        sl.addWidget(_hint("The AI sees these drawn on the template and is told to use them as guidance only - "
-                           "never to paint them into the livery."))
+
+        sl.addWidget(_step("Areas (Lasso tool)"))
+        self.radio_note = QRadioButton("Note area")
+        self.radio_note.setToolTip("A note for the AI about exactly that region")
+        self.radio_out = QRadioButton("Out of bounds (no logos / numbers)")
+        self.radio_out.setToolTip("The livery's paint carries on through it, but the AI is told to put no logos, "
+                                  "sponsors, numbers or text there")
+        self.area_kind = QButtonGroup(self)
+        for rb, kind in ((self.radio_note, "note"), (self.radio_out, "out")):
+            rb.setProperty("kind", kind)
+            self.area_kind.addButton(rb)
+            sl.addWidget(rb)
+        self.radio_note.setChecked(True)
+        self.area_kind.buttonClicked.connect(self._area_kind_clicked)
+        self.check_cleanup = QCheckBox("Double-check out of bounds (+40 s)")
+        self.check_cleanup.setToolTip("After each generation, an extra Nano Banana 3 edit (about 1-3 min, nearby "
+                                      "areas share one) refits logos and text that cross into the out-of-bounds "
+                                      "areas: redrawn whole, smaller or moved, instead of cut off. Only the panels "
+                                      "round those areas can change. Race numbers come back whole but may stay "
+                                      "where they were.")
+        self.check_cleanup.setChecked(bool(config.get("out_of_bounds_cleanup", False)))
+        self.check_cleanup.toggled.connect(lambda on: config.set("out_of_bounds_cleanup", bool(on)))
+        sl.addWidget(self.check_cleanup)
+        sl.addWidget(_hint("The AI sees all of these drawn on the template and is told to use them as guidance only "
+                           "- never to paint them into the livery."))
 
         # selected item
         sl.addWidget(_step("Selected"))
@@ -706,6 +913,7 @@ class TemplateNotesPanel(QWidget):
         self.template_name = name
         self.analysis = None
         self.canvas.set_analysis(None)
+        self.canvas.set_lasso_mode(False)
         self.canvas.sel = None
         if img is None:
             self.notes = None
@@ -740,6 +948,7 @@ class TemplateNotesPanel(QWidget):
         if self.notes is None:
             self.statusMessage.emit("Load a template in the AI Generation tab first.")
             return
+        self.canvas.set_lasso_mode(False)
         if kind == "arrow":
             self.notes.arrows.append(tn.UpArrow((fx, fy), float(self._guess_angle((fx, fy)))))
             self.canvas.select(("arrow", len(self.notes.arrows) - 1))
@@ -767,10 +976,41 @@ class TemplateNotesPanel(QWidget):
         self.edit_note.setFocus()
         self.edit_note.selectAll()
 
+    def _on_lasso_mode(self, on: bool) -> None:
+        (self.btn_lasso if on else self.btn_select).setChecked(True)
+        self._refresh()
+
+    def _edit_area(self, idx: int) -> None:
+        if self.notes is None or not (0 <= idx < len(self.notes.areas)):
+            return
+        self.canvas.select(("area", idx))
+        self.edit_note.setFocus()
+        self.edit_note.selectAll()
+
+    def _selected_area(self) -> Optional[tn.NoteArea]:
+        sel = self.canvas.sel
+        if self.notes is not None and sel and sel[0] == "area" and 0 <= sel[1] < len(self.notes.areas):
+            return self.notes.areas[sel[1]]
+        return None
+
+    def _area_kind_clicked(self, button) -> None:
+        kind = button.property("kind")
+        area = self._selected_area()
+        if area is not None:            # change the selected area
+            if area.kind != kind:
+                area.kind = kind
+                self._save()
+        else:                           # the kind of the next area drawn
+            self.canvas.new_area_kind = kind
+        self._refresh()
+
     def _note_text_edited(self, text: str) -> None:
         sel = self.canvas.sel
         if self.notes is not None and sel and sel[0] == "note" and 0 <= sel[1] < len(self.notes.notes):
             self.notes.notes[sel[1]].text = text
+            self.canvas.update()
+        elif self._selected_area() is not None:
+            self._selected_area().text = text
             self.canvas.update()
 
     def _drop_empty_notes(self) -> None:
@@ -787,13 +1027,14 @@ class TemplateNotesPanel(QWidget):
             self._save()
 
     def _clear_all(self) -> None:
-        if self.notes is None or (not self.notes.arrows and not self.notes.notes):
+        if self.notes is None or (not self.notes.arrows and not self.notes.notes and not self.notes.areas):
             return
-        if QMessageBox.question(self, "Template Notes", "Remove every arrow and note from this template?") \
+        if QMessageBox.question(self, "Template Notes", "Remove every arrow, note and area from this template?") \
                 != QMessageBox.StandardButton.Yes:
             return
         self.notes.arrows.clear()
         self.notes.notes.clear()
+        self.notes.areas.clear()
         self.canvas.select(None)
         self._save()
 
@@ -829,7 +1070,7 @@ class TemplateNotesPanel(QWidget):
     def _refresh(self) -> None:
         n = self.notes
         has = n is not None
-        for w in (self.tile_arrow, self.tile_note, self.btn_preview, self.btn_clear):
+        for w in (self.tile_arrow, self.tile_note, self.btn_preview, self.btn_clear, self.btn_lasso, self.btn_select):
             w.setEnabled(has)
         if has:
             s = n.summary()
@@ -839,7 +1080,10 @@ class TemplateNotesPanel(QWidget):
         sel = self.canvas.sel
         kind = sel[0] if sel else None
         self.arrow_box.setVisible(kind == "arrow")
-        self.edit_note.setVisible(kind == "note")
+        self.edit_note.setVisible(kind in ("note", "area"))
+        area = self._selected_area()
+        shown_kind = area.kind if area is not None else self.canvas.new_area_kind
+        (self.radio_out if shown_kind == "out" else self.radio_note).setChecked(True)
         self.btn_delete.setEnabled(kind is not None)
         if kind == "arrow" and has and 0 <= sel[1] < len(n.arrows):
             a = n.arrows[sel[1]]
@@ -847,8 +1091,21 @@ class TemplateNotesPanel(QWidget):
                                  f"({a.angle:.0f}°).")
         elif kind == "note" and has and 0 <= sel[1] < len(n.notes):
             self.lbl_sel.setText("Note - type it below (Enter when done).")
+            self.edit_note.setPlaceholderText("Type the note, e.g. \"this is the roof\"")
             if self.edit_note.text() != n.notes[sel[1]].text:
                 self.edit_note.setText(n.notes[sel[1]].text)
+        elif area is not None:
+            if area.kind == "out":
+                self.lbl_sel.setText(f"A{sel[1] + 1} - out of bounds. The livery carries on here, but the AI is told "
+                                     f"to keep logos, numbers and text out. A note is optional. Shift+drag with the "
+                                     f"lasso adds to it, Alt+drag cuts out of it.")
+                self.edit_note.setPlaceholderText("Optional, e.g. \"this flap folds under the car\"")
+            else:
+                self.lbl_sel.setText(f"A{sel[1] + 1} - note area. Type what the AI should do here. Shift+drag with "
+                                     f"the lasso adds to it, Alt+drag cuts out of it.")
+                self.edit_note.setPlaceholderText("e.g. \"keep this plain black\"")
+            if self.edit_note.text() != area.text:
+                self.edit_note.setText(area.text)
         else:
-            self.lbl_sel.setText("Nothing selected. Click an arrow or note on the template.")
+            self.lbl_sel.setText("Nothing selected. Click an arrow, note or area on the template.")
         self.canvas.update()

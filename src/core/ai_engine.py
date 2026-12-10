@@ -1,23 +1,28 @@
 """
 AI Generation Engine integrating Google Gemini multimodal image generation
-(Nano Banana 2.1 by default; Gemini 3.1 Flash Image / Gemini 3 Pro Image as fallbacks).
+(Nano Banana 3 by default, through the Interactions API; Nano Banana 2.1 / Gemini 3 Pro Image as fallbacks).
 """
 
 import io
 import re
+import threading
 from typing import List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from src.core import template_fit
 from src.core.config import config
-from src.utils.constants import AVAILABLE_AI_MODELS, DEFAULT_AI_MODEL, DEFAULT_SEARCH_TYPES, FALLBACK_AI_MODEL
+from src.utils.constants import (AVAILABLE_AI_MODELS, DEFAULT_AI_MODEL, DEFAULT_SEARCH_TYPES, FALLBACK_AI_MODEL,
+                                 INTERACTIONS_AI_MODELS)
 
 # Thinking level for every livery / panel / refinement / wheel request (config: ai_thinking_level).
-# Nano Banana 2.1 has minimal / medium (API default) / high; Gemini 3.1 Flash Image has minimal / high. HIGH made a
-# big difference for the screenshot green-screen (15 Oct 2026). Slower per request, same number of requests.
-DEFAULT_THINKING_LEVEL = "HIGH"
+# Nano Banana 3 / 2.1 have minimal / medium (API default) / high; Gemini 3.1 Flash Image has minimal / high.
+# MEDIUM since 10 Dec 2026: HIGH + search took a Nano Banana 3 livery from 42 s to 83 s with no visible gain in a
+# side-by-side test. (The screenshot green-screen keeps its own HIGH - see preview_builder.)
+DEFAULT_THINKING_LEVEL = "MEDIUM"
+# A Nano Banana 3 request normally answers in 30-90 s; no answer in this long = stalled (sent once more).
+DEFAULT_TIMEOUT_SECONDS = 180
 
 
 # ----------------------------------------------------------------------------------------------
@@ -42,8 +47,8 @@ LAYOUT_LOCK_RULES = (
 # How to read the high-contrast layout map template_fit.prepare_for_ai() sends as Image 1.
 TEMPLATE_MAP_RULES = (
     "HOW TO READ IMAGE 1: the light-grey shapes are the car's body panels, unwrapped flat. The dark area around them "
-    "is empty background. The thin grey lines inside the panels are the 3D mesh - they show how the surface curves; "
-    "paint over them so none remain. Black placeholder digits mark where the race number goes. Paint each panel "
+    "is empty background. The thin grey lines and triangles inside the panels are the 3D mesh - a guide to how the "
+    "surface curves, never part of the paint (see NO WIREFRAME LINES). Black placeholder digits mark where the race number goes. Paint each panel "
     "right up to its edge - no border, outline or dark line around or between panels."
 )
 
@@ -51,6 +56,16 @@ TEMPLATE_MAP_RULES = (
 OPEN_HOLES_RULES = (
     "OPEN HOLES / CUT-OUTS: small closed shapes inside a panel with no mesh lines running through them (light "
     "housings, vents, intakes, filler caps, handles) are openings. Paint up to their edge and leave them unpainted."
+)
+
+# Models copy the template's triangle mesh into the paint as thin lines over the artwork (seen with Nano Banana 3,
+# Dec 2026). Stated as its own rule - generation, refinement, area edits and the upright pass all get it.
+NO_MESH_RULES = (
+    "NO WIREFRAME LINES: the thin grey lines and triangles inside the template's panels are the 3D model's mesh, a "
+    "guide only. The returned texture must not contain them anywhere: no thin lines, triangle edges, grid or "
+    "wireframe pattern following the mesh, in any colour, over any paint. Every panel is clean, solid artwork like a "
+    "real car's wrap - the game shows the car's shape by itself. If the sheet you are given already has such lines "
+    "in it, remove them and paint the artwork cleanly through where they were."
 )
 
 # Real liveries are mirrored left/right unless the brief deliberately says otherwise.
@@ -80,9 +95,9 @@ FLAT_COLOUR_RULES = (
     "cartoon shapes, and do not add clutter to a clean design."
 )
 
-RULES = (LAYOUT_LOCK_RULES, ORIENTATION_RULES, OPEN_HOLES_RULES, SYMMETRY_RULES, FLAT_COLOUR_RULES)
-_RULE_MARKERS = ("GEOMETRY LOCK", "ARTWORK ORIENTATION (", "OPEN HOLES / CUT-OUTS", "LEFT/RIGHT SYMMETRY (",
-                 "NO BAKED LIGHTING")
+RULES = (LAYOUT_LOCK_RULES, NO_MESH_RULES, ORIENTATION_RULES, OPEN_HOLES_RULES, SYMMETRY_RULES, FLAT_COLOUR_RULES)
+_RULE_MARKERS = ("GEOMETRY LOCK", "NO WIREFRAME LINES", "ARTWORK ORIENTATION (", "OPEN HOLES / CUT-OUTS",
+                 "LEFT/RIGHT SYMMETRY (", "NO BAKED LIGHTING")
 
 
 def missing_rules(*texts: str) -> list:
@@ -107,8 +122,15 @@ def template_block(prep, image_no: int = 1) -> str:
 class AIEngine:
     """Manages AI-driven livery texture generation with multimodal input."""
 
+    # Longest side of a livery sheet sent to the model (the model works at 1K-2K; answers can still be 4K)
+    UPLOAD_MAX = 2048
+    _CLIENT_LOCK = threading.Lock()
+
     def __init__(self, api_key: Optional[str] = None):
         self._api_key = api_key or config.api_key
+        # Nano Banana 3 interaction that made the last image (None for older models). Store it with the version it
+        # produced and pass it back to refine_livery(previous_interaction_id=...) to continue that conversation.
+        self.last_interaction_id: Optional[str] = None
 
     def set_api_key(self, key: str) -> None:
         self._api_key = key.strip()
@@ -174,8 +196,8 @@ class AIEngine:
     ) -> Image.Image:
         """
         Generates a 2D livery texture map matching the UV wireframe guide
-        using Gemini 3.1 Flash Image / Gemini 3 Pro Image multimodal generation.
-        Returns a 4K (4096 x 4096) RGBA PIL Image.
+        using Gemini image generation (Nano Banana 3 by default).
+        Returns a 4K (4096 x 4096) RGBA PIL Image; self.last_interaction_id is the request to continue from.
         """
         if not self.is_configured():
             raise ValueError(
@@ -223,7 +245,7 @@ class AIEngine:
             effective_prompt += "\n\n" + prep.notes_text   # a custom prompt with its own map rules: still add the notes
         extra = missing_rules(effective_system_instruction, effective_prompt)
         if wireframe is None:
-            extra = [r for r in extra if r not in (LAYOUT_LOCK_RULES, ORIENTATION_RULES, OPEN_HOLES_RULES)]
+            extra = [r for r in extra if r not in (LAYOUT_LOCK_RULES, NO_MESH_RULES, ORIENTATION_RULES, OPEN_HOLES_RULES)]
         if extra:
             effective_prompt += "\n\n" + "\n".join(extra)
         contents.append(effective_prompt)
@@ -238,9 +260,12 @@ class AIEngine:
             aspect_ratio=aspect, postprocess=post,
         )
         self.last_notes = []
+        livery_interaction = self.last_interaction_id
         if wireframe is not None and config.get("orientation_pass", True):
             result = self.fix_rotated_panels(result, wireframe, references,
                                              self._design_brief(prompt or effective_prompt), model_name)
+        # the panel passes are separate requests: refinements continue the main livery's conversation
+        self.last_interaction_id = livery_interaction
         return result
 
     # ------------------------------------------------------------------
@@ -294,6 +319,7 @@ class AIEngine:
             "Keep Image 1's framing exactly (no zoom, shift, border, crop or rotation). Openings inside the panel stay "
             "unpainted, as in Image 2.",
             "",
+            NO_MESH_RULES,
             FLAT_COLOUR_RULES,
         ]
         return "\n".join(lines)
@@ -487,6 +513,128 @@ class AIEngine:
             texts.append(f"blocked: {feedback.block_reason}")
         return None, " | ".join(texts)[:400]
 
+    # ------------------------------------------------------------------
+    # Interactions API (Nano Banana 3)
+    # ------------------------------------------------------------------
+
+    _interactions_client = None
+
+    @staticmethod
+    def request_timeout() -> int:
+        """Seconds before a Nano Banana 3 request counts as stalled (config `ai_timeout_seconds`, default
+        DEFAULT_TIMEOUT_SECONDS). A stalled request is sent once more, then given up."""
+        try:
+            return max(30, int(config.get("ai_timeout_seconds", DEFAULT_TIMEOUT_SECONDS)))
+        except (TypeError, ValueError):
+            return DEFAULT_TIMEOUT_SECONDS
+
+    def _interactions(self):
+        """v1beta client for client.interactions (PNG output is v1beta-only), with the stall timeout."""
+        timeout = self.request_timeout()
+        # Locked: the out-of-bounds double-check sends edits from several threads. Two threads building a client at
+        # once replaced each other's, and the replaced one was closed mid-request ("client has been closed").
+        with self._CLIENT_LOCK:
+            if (self._interactions_client is None or getattr(self, "_interactions_key", None) != self._api_key
+                    or getattr(self, "_interactions_timeout", None) != timeout):
+                from google import genai
+
+                self._interactions_client = genai.Client(
+                    api_key=self._api_key, http_options={"api_version": "v1beta", "timeout": timeout * 1000})
+                self._interactions_key = self._api_key
+                self._interactions_timeout = timeout
+            return self._interactions_client
+
+    @staticmethod
+    def _png_bytes(img: Image.Image) -> bytes:
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        return buf.getvalue()
+
+    @classmethod
+    def _interaction_input(cls, contents: list) -> list:
+        """generate_content-style contents (PIL images and strings) -> Interactions input blocks."""
+        out = []
+        for c in contents:
+            if isinstance(c, Image.Image):
+                img = c if c.mode in ("RGB", "RGBA", "L") else c.convert("RGBA" if "A" in c.getbands() else "RGB")
+                out.append({"type": "image", "mime_type": "image/png", "data": cls._png_bytes(img)})
+            elif isinstance(c, str):
+                out.append({"type": "text", "text": c})
+            elif isinstance(c, dict):  # already an Interactions block (e.g. a mask with annotations)
+                out.append(c)
+            else:
+                raise TypeError(f"unsupported content for an image request: {type(c).__name__}")
+        return out
+
+    @staticmethod
+    def _decode_image_content(content) -> Optional[Image.Image]:
+        import base64
+
+        data = getattr(content, "data", None)
+        if not data:
+            return None
+        raw = base64.b64decode(data) if isinstance(data, str) else bytes(data)
+        try:
+            img = Image.open(io.BytesIO(raw))
+            img.load()
+            return img
+        except Exception:
+            return None
+
+    @classmethod
+    def _extract_interaction_image(cls, interaction) -> Tuple[Optional[Image.Image], str]:
+        """The last model_output image of an interaction (thought steps skipped). Returns (image, text_or_reason)."""
+        images, texts = [], []
+        for step in getattr(interaction, "steps", None) or []:
+            if getattr(step, "type", None) != "model_output":
+                continue
+            for c in getattr(step, "content", None) or []:
+                kind = getattr(c, "type", None)
+                if kind == "image":
+                    img = cls._decode_image_content(c)
+                    if img is not None:
+                        images.append(img)
+                elif kind == "text" and (getattr(c, "text", "") or "").strip():
+                    texts.append(c.text.strip())
+        if not images and getattr(interaction, "output_image", None) is not None:
+            img = cls._decode_image_content(interaction.output_image)
+            if img is not None:
+                images.append(img)
+        if images:
+            return images[-1], ""
+        status = getattr(interaction, "status", None)
+        errs = getattr(interaction, "errors", None)
+        if status and status != "completed":
+            texts.append(f"status={status}")
+        if errs:
+            texts.append(f"errors={errs}")
+        return None, " | ".join(texts)[:400]
+
+    def _interaction_attempt(self, model: str, contents: list, system_instruction: str, size_opt,
+                             aspect_ratio: str, thinking: str, search: List[str],
+                             previous_interaction_id: Optional[str], background: Optional[str] = None):
+        """One client.interactions.create call. Returns (image, info, interaction_id)."""
+        fmt = {"type": "image", "mime_type": "image/png"}
+        if aspect_ratio:
+            fmt["aspect_ratio"] = aspect_ratio
+        if size_opt:
+            fmt["image_size"] = size_opt
+        if background:
+            fmt["background"] = background
+        kwargs = dict(model=model, input=self._interaction_input(contents), response_format=fmt)
+        if system_instruction:
+            kwargs["system_instruction"] = system_instruction
+        if previous_interaction_id:
+            kwargs["previous_interaction_id"] = previous_interaction_id
+        if thinking:
+            kwargs["generation_config"] = {"thinking_level": thinking.lower()}
+        if search:
+            names = {"web": "web_search", "image": "image_search"}
+            kwargs["tools"] = [{"type": "google_search", "search_types": [names[s] for s in search if s in names]}]
+        interaction = self._interactions().interactions.create(**kwargs)
+        img, info = self._extract_interaction_image(interaction)
+        return img, info, getattr(interaction, "id", None)
+
     def _run_image_request(
         self,
         contents: list,
@@ -497,6 +645,11 @@ class AIEngine:
         label: str = "livery",
         aspect_ratio: str = "1:1",
         postprocess=None,
+        previous_interaction_id: Optional[str] = None,
+        chained_contents: Optional[list] = None,
+        background: Optional[str] = None,
+        models: Optional[List[str]] = None,
+        use_search: Optional[bool] = None,
     ) -> Image.Image:
         """
         Sends one multimodal request, walking through models and output sizes until an image comes back.
@@ -506,14 +659,24 @@ class AIEngine:
         Search: config `ai_search_types` (default web + image) adds the Google Search tool with Web Search and
         Image Search, so the model can look up real sponsor logos, team colours and reference photos.
         A model that refuses either setting gets the same request again without it.
+
+        Nano Banana 3 (INTERACTIONS_AI_MODELS) goes through the Interactions API. With previous_interaction_id and
+        chained_contents, it continues that earlier request (Google keeps its images, prompt and thinking), sending
+        only chained_contents; if the chain can't be continued (expired, refused) the full `contents` go instead.
+        Older models always get the full `contents`. After the call, self.last_interaction_id is the id of the
+        interaction that made the image (None for older models) - pass it back to continue from that result.
+        background: "transparent" asks Nano Banana 3 for a PNG with alpha (ignored by older models).
+        models: try only these (default: the chosen model, then every fallback). use_search=False: no search tool.
         """
         from google import genai
         from google.genai import types
 
+        self.last_interaction_id = None
         client = genai.Client(api_key=self._api_key)
         errors: List[str] = []
         thinking = self.thinking_level()
-        search = self.search_types()
+        search = self.search_types() if use_search is not False else []
+        chain_id = previous_interaction_id if chained_contents else None
 
         def make_config(size_opt, with_thinking: bool, with_search: bool):
             image_cfg = (
@@ -538,39 +701,80 @@ class AIEngine:
             low = msg.lower()
             return "INVALID_ARGUMENT" in msg and any(w in low for w in words)
 
-        for current_model in self._models_to_try(model_name):
+        def refused_interaction(msg: str, *words) -> bool:
+            low = msg.lower()
+            return ("400" in msg or "invalid" in low) and any(w in low for w in words)
+
+        for current_model in (models or self._models_to_try(model_name)):
             use_thinking = bool(thinking)
             use_search = bool(search)
+            via_interactions = current_model in INTERACTIONS_AI_MODELS
             for size_opt in sizes:
                 try:
+                    use_chain = bool(via_interactions and chain_id)
                     print(f"[AIEngine] {label}: {current_model} @ {size_opt or 'default'}, "
                           f"thinking {thinking if use_thinking else 'model default'}, "
-                          f"search {'+'.join(search) if use_search else 'off'}...")
+                          f"search {'+'.join(search) if use_search else 'off'}"
+                          f"{', continuing ' + chain_id if use_chain else ''}...")
                     response = None
-                    for _ in range(3):  # at most: as asked, minus a refused setting, minus the other
+                    result = None
+                    stalled = False
+                    for _ in range(5):  # at most: as asked, a stall retry, minus the chain / a refused setting / the other
                         try:
-                            response = client.models.generate_content(
-                                model=current_model, contents=contents,
-                                config=make_config(size_opt, use_thinking, use_search),
-                            )
+                            if via_interactions:
+                                result = self._interaction_attempt(
+                                    current_model, chained_contents if use_chain else contents, system_instruction,
+                                    size_opt, aspect_ratio, thinking if use_thinking else "",
+                                    search if use_search else [], chain_id if use_chain else None, background)
+                            else:
+                                response = client.models.generate_content(
+                                    model=current_model, contents=contents,
+                                    config=make_config(size_opt, use_thinking, use_search),
+                                )
                             break
                         except Exception as e:
                             m = str(e)
+                            is_refusal = refused_interaction if via_interactions else refused
+                            if any(marker in m for marker in self._FATAL_ERROR_MARKERS):
+                                raise
+                            if "timed out" in m.lower() or "timeout" in m.lower():
+                                # Nano Banana 3 sometimes stalls for 10+ min on a request that normally takes
+                                # 30-90 s (seen 9-10 Dec 2026). A fresh copy usually comes back quickly: send it
+                                # once more, unchanged (a stall isn't a broken chain), then give up.
+                                if stalled or not via_interactions:
+                                    raise
+                                stalled = True
+                                print(f"[AIEngine] {current_model} gave no answer in {self.request_timeout()} s - "
+                                      "sending the same request once more")
+                                continue
+                            if use_chain and ("404" in m or "400" in m or "not found" in m.lower()
+                                              or "invalid" in m.lower()):
+                                # the earlier interaction expired / was refused: send the full request instead
+                                print(f"[AIEngine] couldn't continue {chain_id} ({m[:120]}) - sending the full request")
+                                use_chain = False
                             # this model refused a setting itself (no image was made): same request without it
-                            if use_search and refused(m, "search", "tool", "grounding"):
+                            elif use_search and is_refusal(m, "search", "tool", "grounding"):
                                 print(f"[AIEngine] {current_model} refused Google Search ({m[:120]}) - sending without")
                                 use_search = False
-                            elif use_thinking and refused(m, "think"):
+                            elif use_thinking and is_refusal(m, "think"):
                                 print(f"[AIEngine] {current_model} refused the thinking level ({m[:120]}) - sending without")
                                 use_thinking = False
                             else:
                                 raise
-                    if response is None:
-                        raise RuntimeError("request kept being refused")
-                    self._log_grounding(response, label)
-                    img, info = self._extract_image(response)
+                    if via_interactions:
+                        if result is None:
+                            raise RuntimeError("request kept being refused")
+                        img, info, interaction_id = result
+                    else:
+                        if response is None:
+                            raise RuntimeError("request kept being refused")
+                        self._log_grounding(response, label)
+                        img, info = self._extract_image(response)
+                        interaction_id = None
                     if img is not None:
-                        print(f"[AIEngine] {label}: got {img.size} from {current_model}")
+                        print(f"[AIEngine] {label}: got {img.size} {img.mode} from {current_model}"
+                              f"{' (interaction ' + interaction_id + ')' if interaction_id else ''}")
+                        self.last_interaction_id = interaction_id
                         if postprocess is not None:
                             return postprocess(img)
                         return self._finalize_image(img, target_resolution)
@@ -581,6 +785,12 @@ class AIEngine:
                     print(f"[AIEngine] {current_model} @ {size_opt}: {msg[:200]}")
                     if any(marker in msg for marker in self._FATAL_ERROR_MARKERS):
                         raise RuntimeError(f"Gemini rejected the API key / permissions: {msg}") from e
+                    if via_interactions and ("timed out" in msg.lower() or "timeout" in msg.lower()):
+                        # stalled twice: don't start yet another wait at a smaller size - say so and stop
+                        mins = self.request_timeout() / 60
+                        raise RuntimeError(
+                            f"{current_model} didn't answer within {mins:g} minutes, twice, so the request was "
+                            "stopped. Google seems busy - try again in a moment.") from e
                     errors.append(f"{current_model} @ {size_opt or 'default'}: {msg[:160]}")
                     if "NOT_FOUND" in msg or "404" in msg:
                         break  # model doesn't exist for this key; no point trying other sizes
@@ -670,7 +880,7 @@ class AIEngine:
             + "\n".join(f"- {rule}" for rule in RULES)
             + "\n- A change marked on one side of the car also applies to the matching place on the other side, "
             "unless the notes say it is for one side only. If the current livery has baked-in reflections, "
-            "upside-down text or painted-over openings, fix them while you are at it."
+            "wireframe / mesh lines, upside-down text or painted-over openings, fix them while you are at it."
         )
 
     def refine_livery(
@@ -683,11 +893,18 @@ class AIEngine:
         finish: str = "",
         target_resolution: int = 4096,
         model_name: Optional[str] = None,
+        previous_interaction_id: Optional[str] = None,
     ) -> Image.Image:
         """
         Refines an existing 2D livery texture map using Gemini multimodal generation
         guided by user hand-drawn annotations and refinement notes.
         Returns a 4K (4096 x 4096) RGBA PIL Image.
+
+        previous_interaction_id: the Nano Banana 3 interaction that made `current_livery`. The request then
+        continues that conversation - the model still has the template, references, brief and its own earlier
+        thinking - and only the current sheet, the markup and the notes are sent. The current sheet is always sent
+        because the app post-processes every result (template fit, upright panels), so it differs slightly from
+        the image Google kept. Without an id (hand-painted / loaded versions, older models) everything is sent.
         """
         if not self.is_configured():
             raise ValueError(
@@ -713,19 +930,20 @@ class AIEngine:
             wf_idx = len(contents)
             prompt_parts.append(f"- Image {wf_idx}: UV layout map of this car (light-grey panels = paint area, dark = background).")
 
-        # 2. Current Livery (preserve full 4K resolution)
+        # 2. Current Livery - sent at 2K: the model works at 1K-2K natively (4K answers are upscaled), so a 4K
+        #    upload (~15 MB PNG, twice with the markup) only added upload time. The answer still comes back at 4K.
         curr_copy = current_livery.copy().convert("RGB")
-        if max(curr_copy.size) > 4096:
-            curr_copy.thumbnail((4096, 4096), Image.Resampling.LANCZOS)
+        if max(curr_copy.size) > self.UPLOAD_MAX:
+            curr_copy.thumbnail((self.UPLOAD_MAX, self.UPLOAD_MAX), Image.Resampling.LANCZOS)
         contents.append(curr_copy)
         curr_idx = len(contents)
         prompt_parts.append(f"- Image {curr_idx}: Current Livery Texture Sheet (Base design to be modified).")
 
-        # 3. Annotated Markup (preserve full 4K resolution)
+        # 3. Annotated Markup (2K, same as the sheet)
         if annotated_livery is not None:
             annot_copy = annotated_livery.copy().convert("RGB")
-            if max(annot_copy.size) > 4096:
-                annot_copy.thumbnail((4096, 4096), Image.Resampling.LANCZOS)
+            if max(annot_copy.size) > self.UPLOAD_MAX:
+                annot_copy.thumbnail((self.UPLOAD_MAX, self.UPLOAD_MAX), Image.Resampling.LANCZOS)
             contents.append(annot_copy)
             annot_idx = len(contents)
             prompt_parts.append(f"- Image {annot_idx}: Annotated Markup (User's hand-drawn notes, arrows, and circles showing exact changes).")
@@ -759,9 +977,173 @@ class AIEngine:
         full_prompt = "\n".join(prompt_parts)
         contents.append(full_prompt)
 
+        chained = None
+        if previous_interaction_id:
+            chained = self.build_chained_refinement(curr_copy, annot_copy if annotated_livery is not None else None,
+                                                    notes)
+
         return self._run_image_request(
-            contents, system_instruction, target_resolution, model_name, label="refinement"
+            contents, system_instruction, target_resolution, model_name, label="refinement",
+            previous_interaction_id=previous_interaction_id, chained_contents=chained,
         )
+
+    @staticmethod
+    def build_chained_refinement(current: Image.Image, annotated: Optional[Image.Image], notes: str) -> list:
+        """Contents for a refinement that continues an earlier Nano Banana 3 interaction: the earlier turns already
+        hold the template, references and rules, so this turn only carries the current sheet, markup and notes."""
+        lines = [
+            "Next change to the livery texture sheet.",
+            "- Image 1: the current sheet. It is your last result after my app lined it up with the template and "
+            "fixed rotated panels - continue from exactly this sheet, not from your own earlier copy.",
+        ]
+        contents: list = [current]
+        if annotated is not None:
+            contents.append(annotated)
+            lines.append("- Image 2: the same sheet with my hand-drawn markup (arrows, circles, notes) showing where "
+                         "and what to change. The markup itself must not appear in the result.")
+        lines += [
+            "",
+            "CHANGES:",
+            notes.strip() if notes and notes.strip() else "Apply the changes marked on Image 2.",
+            "",
+            "Change only that. Everything else - panels, colours, logos, text, number - stays exactly as in Image 1. "
+            "One exception: if Image 1 shows thin wireframe / triangle-mesh lines from the template over the paint, "
+            "remove them - they must never be in the texture. All the rules from before still apply. Return the full "
+            "flat texture sheet in the same framing.",
+        ]
+        contents.append("\n".join(lines))
+        return contents
+
+    # ------------------------------------------------------------------
+    # Area edits (Nano Banana 3 masks)
+    # ------------------------------------------------------------------
+
+    # Nano Banana 3 mask edits: the base image may be at most 2048 px and the answer at most 2K - a 2049 px base or
+    # a 4K answer is refused with a bare 400 (checked 9 Dec 2026). One mask per request, but a mask may hold several
+    # areas and they all come back in one turn.
+    MASK_EDIT_MAX = 2048
+    MASK_EDIT_MIN = 512
+
+    @staticmethod
+    def build_area_system_instruction() -> str:
+        return (
+            "You are a professional race livery designer for the sim racing game Automobilista 2. You edit part of a "
+            "flat 2D livery texture sheet. Change only the white areas of the mask, exactly as asked; everything "
+            "outside them stays as it is. The result is a flat texture, never a 3D render of a car.\n\n"
+            + "Inside the areas, paint clean artwork with no thin wireframe / triangle-mesh lines, even where the "
+            "sheet around them shows some.\n\n"
+            + FLAT_COLOUR_RULES
+        )
+
+    @staticmethod
+    def area_edit_box(mask: Image.Image, size: Tuple[int, int], max_side: int = 2048,
+                      min_side: int = 512) -> Tuple[Tuple[int, int, int, int], float]:
+        """
+        Square crop round every marked area (a little context around them) and the scale it is sent at.
+        Areas that fit in max_side px are edited at full resolution (scale 1); areas spread wider are sent scaled
+        down to max_side and come back that much softer.
+        """
+        W, H = size
+        bbox = mask.getbbox()
+        if bbox is None:
+            raise ValueError("No edit areas marked")
+        l, t, r, b = bbox
+        pad = max(32, int(0.06 * max(r - l, b - t)))
+        side = max(r - l, b - t) + 2 * pad
+        side = min(max(side, min_side), min(W, H))
+        cx, cy = (l + r) // 2, (t + b) // 2
+        x0 = min(max(0, cx - side // 2), W - side)
+        y0 = min(max(0, cy - side // 2), H - side)
+        box = (x0, y0, x0 + side, y0 + side)
+        # areas wider than the square (non-square sheet, very spread out): the whole sheet, squashed to square
+        if r - l > side or b - t > side:
+            box = (0, 0, W, H)
+            side = max(W, H)
+        return box, min(1.0, max_side / side)
+
+    def refine_areas(
+        self,
+        current_livery: Image.Image,
+        area_mask: Image.Image,
+        notes: str,
+        area_guide: Optional[Image.Image] = None,
+        area_count: int = 1,
+        previous_interaction_id: Optional[str] = None,
+        model_name: Optional[str] = None,
+        guide_text: Optional[str] = None,
+    ) -> Image.Image:
+        """
+        Repaints only the marked areas of the livery (Nano Banana 3 mask edit) and returns the full sheet.
+        guide_text: sends area_guide whatever area_count is, described with this text instead of the default.
+        area_mask: white = may change, same size as the livery. area_guide: the livery with the areas outlined and
+        numbered, so the notes can say "1: ..., 2: ...". The answer is pasted back through the mask, so nothing
+        outside the areas changes at all. self.last_area_scale is the resolution the areas were edited at (1.0 =
+        full); self.last_interaction_id the request to continue from.
+        """
+        if not self.is_configured():
+            raise ValueError("Gemini API key is not configured. Please enter it in Settings.")
+        models = [m for m in self._models_to_try(model_name) if m in INTERACTIONS_AI_MODELS]
+        if not models:
+            raise RuntimeError("Area edits need Nano Banana 3 (gemini-nano-banana-3). Pick it in Settings.")
+
+        base = current_livery.convert("RGBA")
+        W, H = base.size
+        mask = area_mask.convert("L")
+        if mask.size != (W, H):
+            mask = mask.resize((W, H), Image.Resampling.NEAREST)
+        mask = mask.point(lambda v: 255 if v > 127 else 0)
+        box, scale = self.area_edit_box(mask, (W, H), self.MASK_EDIT_MAX, self.MASK_EDIT_MIN)
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        send = (max(1, round(bw * scale)), max(1, round(bh * scale)))
+        if send[0] != send[1]:  # whole non-square sheet: send it square, stretch back afterwards
+            send = (max(send), max(send))
+
+        def crop(img: Image.Image, resample) -> Image.Image:
+            c = img.crop(box)
+            return c.resize(send, resample) if c.size != send else c
+
+        rgb = Image.new("RGB", base.size, (0, 0, 0))
+        rgb.paste(base, mask=base.getchannel("A"))  # the base must be opaque
+        base_crop = crop(rgb, Image.Resampling.LANCZOS)
+        mask_crop = crop(mask, Image.Resampling.NEAREST).point(lambda v: 255 if v > 127 else 0)
+
+        def tagged(img: Image.Image, ref: Optional[str] = None) -> dict:
+            blk = {"type": "image", "mime_type": "image/png", "data": self._png_bytes(img)}
+            if ref:
+                blk["annotations"] = [{"type": "image_metadata", "reference_type": ref}]
+            return blk
+
+        contents: list = [tagged(base_crop, "base_image"), tagged(mask_crop, "mask")]
+        lines = ["Change only the white areas of the mask. Everything outside them stays exactly as it is."]
+        if area_guide is not None and (area_count > 1 or guide_text):
+            contents.append(tagged(crop(area_guide.convert("RGB"), Image.Resampling.LANCZOS)))
+            lines.append(guide_text or "The extra image is the same picture with the edit areas outlined and "
+                         "numbered in magenta - the outlines and numbers are guides only, never paint them.")
+        lines += ["", "CHANGES:", notes.strip() if notes and notes.strip() else "Improve these areas."]
+        contents.append("\n".join(lines))
+
+        size_opt = "1K" if max(send) <= 1024 else "2K"
+        print(f"[AIEngine] area edit: {area_count} area(s), crop {box} sent at {send[0]}x{send[1]} "
+              f"({scale:.0%} resolution)")
+        result = self._run_image_request(
+            contents, self.build_area_system_instruction(), max(send), model_name,
+            sizes=(size_opt,), label="area edit", aspect_ratio="", postprocess=lambda im: im.convert("RGB"),
+            models=models,
+        )
+        # Not chained on purpose: the crop + mask + numbered guide carry everything the edit needs, and continuing
+        # the livery's conversation (template, references, search, earlier thinking) made a 2-area edit run past
+        # 5 minutes where the same edit on its own took 88 s (9-10 Dec 2026). previous_interaction_id is kept in the
+        # signature so callers don't change if chaining proves worth it later.
+        patch = result.resize((bw, bh), Image.Resampling.LANCZOS) if result.size != (bw, bh) else result
+        # feathered paste through the mask (grown 2 px so the seam sits on the model's own blend)
+        soft = mask.crop(box).filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(1.5))
+        out = base.copy()
+        region = out.crop(box)
+        merged = Image.composite(patch.convert("RGBA"), region, soft)
+        merged.putalpha(region.getchannel("A"))  # keep the sheet's own alpha (matte / gloss mask)
+        out.paste(merged, box[:2])
+        self.last_area_scale = scale
+        return out
 
     @staticmethod
     def refine_mock_livery(

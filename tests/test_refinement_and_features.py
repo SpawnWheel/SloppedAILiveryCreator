@@ -272,7 +272,7 @@ class TestUIWidgets(unittest.TestCase):
 
         eff_auto = box.get_effective_preview_thumbnail()
         self.assertIsNotNone(eff_auto)
-        self.assertEqual(eff_auto.size, (2048, 600))
+        self.assertEqual(eff_auto.size, (2048, 768))
         self.assertIsNone(box.get_custom_preview())
 
         # Set custom preview
@@ -280,7 +280,7 @@ class TestUIWidgets(unittest.TestCase):
         box.set_custom_preview(custom_shot)
         self.assertIsNotNone(box.get_custom_preview())
         eff_custom = box.get_effective_preview_thumbnail()
-        self.assertEqual(eff_custom.size, (2048, 600))
+        self.assertEqual(eff_custom.size, (2048, 768))
 
         # Reset
         box.clear_custom_preview()
@@ -367,13 +367,14 @@ class TestGlossAndFlatPrompt(unittest.TestCase):
         )
         self.assertNotIn("Paint Finish", prompt)
         self.assertNotIn("Matte", prompt)
-        self.assertIn("no scene lighting", prompt.lower())
         self.assertIn("NO BAKED LIGHTING", AIEngine.build_default_system_instruction())
         self.assertIn("NO BAKED LIGHTING", AIEngine.build_refinement_system_instruction())
         low = FLAT_COLOUR_RULES.lower()
         self.assertIn("environment reflections", low)
         self.assertIn("do not simplify", low)          # artwork keeps its depth
+        self.assertIn("clutter", low)                  # ...but clean designs stay clean
         self.assertNotIn("vector-crisp", AIEngine.build_default_system_instruction().lower())
+        self.assertNotIn("flame", AIEngine.build_default_system_instruction().lower())  # no built-in style bias
 
 class TestHolesAndSymmetryPrompt(unittest.TestCase):
     """Openings inside panels stay unpainted; left/right design is mirrored unless the user asks otherwise."""
@@ -384,9 +385,6 @@ class TestHolesAndSymmetryPrompt(unittest.TestCase):
         for instr in (AIEngine.build_default_system_instruction(), AIEngine.build_refinement_system_instruction()):
             self.assertIn("OPEN HOLES", instr)
             self.assertIn("LEFT/RIGHT SYMMETRY", instr)
-        user = AIEngine.build_default_user_prompt(user_guidance="#35 on both doors").lower()
-        self.assertIn("cut-out", user)
-        self.assertIn("asymmetric", user)
         self.assertIn("unpainted", OPEN_HOLES_RULES.lower())
         low = SYMMETRY_RULES.lower()
         self.assertIn("unless the design instructions explicitly ask", low)
@@ -400,15 +398,17 @@ class TestHolesAndSymmetryPrompt(unittest.TestCase):
         engine = AIEngine(api_key="dummy_key_123")
         captured = {}
 
-        def fake_run(contents, *a, **kw):
-            captured["prompt"] = contents[-1]
+        def fake_run(contents, system, *a, **kw):
+            captured["prompt"], captured["system"] = contents[-1], system
             return Image.new("RGBA", (64, 64))
 
         with mock.patch.object(engine, "_run_image_request", side_effect=fake_run), \
                 mock.patch.object(engine, "fix_rotated_panels", side_effect=lambda r, *a, **k: r):
             engine.generate_livery(Image.new("RGB", (64, 64), "white"), [], prompt="red car")
-        self.assertEqual(captured["prompt"].count("OPEN HOLES / CUT-OUTS"), 1)
-        self.assertEqual(captured["prompt"].count("LEFT/RIGHT SYMMETRY ("), 1)
+        # rules come from the system instruction, so a custom user prompt doesn't get them a second time
+        self.assertEqual(captured["prompt"].count("OPEN HOLES / CUT-OUTS"), 0)
+        self.assertEqual(captured["system"].count("OPEN HOLES / CUT-OUTS"), 1)
+        self.assertEqual(captured["system"].count("LEFT/RIGHT SYMMETRY ("), 1)
         self.assertEqual(AIEngine._design_brief(captured["prompt"]), "red car")
 
 
@@ -420,10 +420,8 @@ class TestOrientationPrompt(unittest.TestCase):
 
         self.assertIn("ARTWORK ORIENTATION", AIEngine.build_default_system_instruction())
         self.assertIn("ARTWORK ORIENTATION", AIEngine.build_refinement_system_instruction())
-        user = AIEngine.build_default_user_prompt(user_guidance="#35 on both doors")
-        self.assertIn("upright on the car", user.lower())
         low = ORIENTATION_RULES.lower()
-        for phrase in ("wheel-arch", "never be mirrored", "upside-down", "orientation map", "step 3"):
+        for phrase in ("upright on the car", "never mirrored", "upside-down", "placeholder"):
             self.assertIn(phrase, low)
 
     def test_orientation_appended_to_custom_prompts(self):
@@ -434,13 +432,49 @@ class TestOrientationPrompt(unittest.TestCase):
         engine = AIEngine(api_key="dummy_key_123")
         captured = {}
 
-        def fake_run(contents, *a, **kw):
-            captured["prompt"] = contents[-1]
+        def fake_run(contents, system, *a, **kw):
+            captured["both"] = system + "\n" + contents[-1]
             return Image.new("RGBA", (64, 64))
 
         tpl = Image.new("RGB", (256, 256), "white")
         with mock.patch.object(engine, "_run_image_request", side_effect=fake_run):
             engine.generate_livery(tpl, [], "my own custom prompt", target_resolution=64)
-            self.assertEqual(captured["prompt"].count("ARTWORK ORIENTATION ("), 1)
+            self.assertEqual(captured["both"].count("ARTWORK ORIENTATION ("), 1)
+            # a custom system instruction without the rules still gets each rule exactly once
+            engine.generate_livery(tpl, [], "my own custom prompt", system_instruction="Paint cars.",
+                                   target_resolution=64)
+            self.assertEqual(captured["both"].count("ARTWORK ORIENTATION ("), 1)
             engine.refine_livery(Image.new("RGB", (64, 64)), notes="move the number", wireframe=tpl)
-            self.assertIn("ARTWORK ORIENTATION (", captured["prompt"])
+            self.assertEqual(captured["both"].count("ARTWORK ORIENTATION ("), 1)
+
+
+class TestPromptStaysShort(unittest.TestCase):
+    """The brief got lost in ~2,700 words of repeated rules. Keep the prompt short and the brief up front."""
+
+    def test_short_brief_first_no_repeats(self):
+        from unittest import mock
+        from PIL import Image
+        from src.core.ai_engine import AIEngine
+
+        engine = AIEngine(api_key="dummy_key_123")
+        seen = {}
+
+        def fake_run(contents, system, *a, **kw):
+            seen["system"], seen["prompt"] = system, contents[-1]
+            return Image.new("RGBA", (64, 64))
+
+        user = AIEngine.build_default_user_prompt(user_guidance="Gulf style livery, number 7",
+                                                  reference_roles=["Main reference"])
+        with mock.patch.object(engine, "_run_image_request", side_effect=fake_run), \
+                mock.patch.object(engine, "fix_rotated_panels", side_effect=lambda r, *a, **k: r):
+            engine.generate_livery(Image.new("RGB", (256, 256), "white"), [(Image.new("RGB", (8, 8)), "Main reference")],
+                                   prompt=user, system_instruction=AIEngine.build_default_system_instruction(),
+                                   target_resolution=64)
+        both = seen["system"] + "\n" + seen["prompt"]
+        self.assertLess(len(both.split()), 900)
+        self.assertLess(seen["prompt"].index("Gulf style livery"), 200)   # brief near the top
+        for marker in ("GEOMETRY LOCK", "ARTWORK ORIENTATION (", "OPEN HOLES / CUT-OUTS",
+                       "LEFT/RIGHT SYMMETRY (", "NO BAKED LIGHTING"):
+            self.assertEqual(both.count(marker), 1, marker)
+        self.assertNotIn("1:1 square", both)                              # the app sends the real aspect ratio
+        self.assertNotIn("flame", both.lower())

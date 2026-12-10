@@ -52,7 +52,7 @@ def _slug(text: str, fallback: str = "ref") -> str:
 def build_pack_prompt(user_prompt: str, system_instruction: str, has_template: bool,
                       n_refs: int, aspect_ratio: str = "1:1", prep=None) -> str:
     """Merges system rules + user prompt + the rules the app normally appends into one pasteable prompt."""
-    from src.core.ai_engine import (LAYOUT_LOCK_RULES, OPEN_HOLES_RULES, ORIENTATION_RULES, missing_rules,
+    from src.core.ai_engine import (LAYOUT_LOCK_RULES, NO_MESH_RULES, OPEN_HOLES_RULES, ORIENTATION_RULES, missing_rules,
                                     template_block)
 
     attach = []
@@ -79,7 +79,7 @@ def build_pack_prompt(user_prompt: str, system_instruction: str, has_template: b
     # rules normally live in the system instruction (merged in above); add any a custom prompt dropped
     extra = missing_rules(system_instruction, user_prompt)
     if not has_template:
-        extra = [r for r in extra if r not in (LAYOUT_LOCK_RULES, ORIENTATION_RULES, OPEN_HOLES_RULES)]
+        extra = [r for r in extra if r not in (LAYOUT_LOCK_RULES, NO_MESH_RULES, ORIENTATION_RULES, OPEN_HOLES_RULES)]
     if extra:
         parts += [""] + extra
     return "\n".join(p for p in parts if p is not None).strip() + "\n"

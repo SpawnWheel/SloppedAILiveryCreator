@@ -1,13 +1,15 @@
 """
 Interactive Drawing Canvas & Annotation Viewport for Livery Refinement.
-Supports freehand drawing, arrows, bounding boxes, text callouts, eraser, and undo.
+Supports freehand drawing, arrows, bounding boxes, text callouts, eraser, and undo - plus lasso edit areas
+(Nano Banana 3 mask edits): drag = new area, Shift+drag = add an area (or grow the one it overlaps),
+Alt+drag = cut a piece out. Areas are numbered so the refinement notes can say "1: ..., 2: ...".
 """
 
 import math
 from typing import List, Optional
 from PIL import Image
 
-from PySide6.QtCore import QPoint, QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -33,6 +35,12 @@ class ToolType:
     RECT = "rect"
     TEXT = "text"
     ERASER = "eraser"
+    LASSO = "lasso"   # edit areas (mask) - not burned into the markup image
+
+
+AREA_FILL = QColor(0, 220, 255, 55)
+AREA_LINE = QColor(0, 220, 255)
+GUIDE_LINE = QColor(255, 0, 255)  # outline / number colour on the guide image sent to the AI
 
 
 class AnnotationCanvas(QWidget):
@@ -42,6 +50,7 @@ class AnnotationCanvas(QWidget):
     """
 
     annotationsChanged = Signal(bool)  # True if has annotations, False if empty
+    areasChanged = Signal(int)  # number of lasso edit areas
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -74,7 +83,7 @@ class AnnotationCanvas(QWidget):
         self._overlay_image.fill(Qt.GlobalColor.transparent)
 
         # Undo stack for annotations (stores copies of QImage overlay)
-        self._undo_stack: List[QImage] = []
+        self._undo_stack: list = []  # ("overlay", QImage) / ("areas", [QPainterPath]) entries, oldest first
         self._max_undo = 15
         self._stroke_count: int = 0
 
@@ -89,6 +98,11 @@ class AnnotationCanvas(QWidget):
         self._last_canvas_pt: Optional[QPoint] = None
         self._start_canvas_pt: Optional[QPoint] = None
         self._current_canvas_pt: Optional[QPoint] = None
+
+        # Lasso edit areas (canvas coordinates, numbered by list order)
+        self._areas: List[QPainterPath] = []
+        self._lasso_pts: List[QPointF] = []
+        self._lasso_mode: str = "new"  # new / add / subtract
 
         self._placeholder_text = (
             "Getting started\n\n"
@@ -148,29 +162,144 @@ class AnnotationCanvas(QWidget):
         self.update()
 
     def clear_annotations(self) -> None:
-        """Clears all drawings from the annotation layer."""
+        """Clears all drawings from the annotation layer, and the edit areas."""
         self._save_undo()
         self._overlay_image.fill(Qt.GlobalColor.transparent)
         self._stroke_count = 0
         self.annotationsChanged.emit(False)
+        if self._areas:
+            self._save_area_undo()
+            self._areas = []
+            self.areasChanged.emit(0)
         self.update()
+
+    def clear_areas(self) -> None:
+        if self._areas:
+            self._save_area_undo()
+            self._areas = []
+            self.areasChanged.emit(0)
+            self.update()
 
     def has_annotations(self) -> bool:
         """Checks if the annotation layer has any active annotations."""
         return self._stroke_count > 0
 
     def undo(self) -> None:
-        """Reverts the last drawn stroke."""
+        """Reverts the last drawn stroke or edit-area change."""
         if self._undo_stack:
-            self._overlay_image = self._undo_stack.pop()
-            self._stroke_count = max(0, self._stroke_count - 1)
-            self.annotationsChanged.emit(self.has_annotations())
+            kind, data = self._undo_stack.pop()
+            if kind == "areas":
+                self._areas = data
+                self.areasChanged.emit(len(self._areas))
+            else:
+                self._overlay_image = data
+                self._stroke_count = max(0, self._stroke_count - 1)
+                self.annotationsChanged.emit(self.has_annotations())
             self.update()
 
-    def _save_undo(self) -> None:
+    def _push_undo(self, entry) -> None:
         if len(self._undo_stack) >= self._max_undo:
             self._undo_stack.pop(0)
-        self._undo_stack.append(self._overlay_image.copy())
+        self._undo_stack.append(entry)
+
+    def _save_undo(self) -> None:
+        self._push_undo(("overlay", self._overlay_image.copy()))
+
+    def _save_area_undo(self) -> None:
+        self._push_undo(("areas", [QPainterPath(a) for a in self._areas]))
+
+    # ==========================================================================
+    # Lasso edit areas
+    # ==========================================================================
+
+    def area_count(self) -> int:
+        return len(self._areas)
+
+    def has_areas(self) -> bool:
+        return bool(self._areas)
+
+    def add_area_polygon(self, points, mode: str = "add") -> None:
+        """Adds a lasso polygon (canvas coordinates 0..4096). mode: new (replace all areas), add (new numbered area,
+        or grow the area it overlaps), subtract (cut it out of every area)."""
+        pts = [QPointF(*p) if isinstance(p, (tuple, list)) else QPointF(p) for p in points]
+        if len(pts) < 3:
+            return
+        path = QPainterPath()
+        path.addPolygon(QPolygonF(pts))
+        path.closeSubpath()
+        r = path.boundingRect()
+        if r.width() < 8 and r.height() < 8:
+            return
+        self._save_area_undo()
+        if mode == "subtract":
+            areas = [a.subtracted(path) for a in self._areas]
+            self._areas = [a.simplified() for a in areas if not a.isEmpty() and a.boundingRect().width() > 2]
+        elif mode == "new":
+            self._areas = [path]
+        else:
+            hit = next((i for i, a in enumerate(self._areas) if a.intersects(path)), None)
+            if hit is None:
+                self._areas.append(path)
+            else:
+                self._areas[hit] = self._areas[hit].united(path).simplified()
+        self.areasChanged.emit(len(self._areas))
+        self.update()
+
+    def _paint_areas(self, painter: QPainter, w: int, h: int, fill: Optional[QColor], line: QColor,
+                     line_px: float, label_px: float) -> None:
+        """Draws the areas scaled from the 4096 canvas onto a w x h surface, with their numbers."""
+        painter.save()
+        painter.scale(w / self._canvas_size, h / self._canvas_size)
+        k = self._canvas_size / max(1, min(w, h))  # surface px -> canvas units
+        painter.setPen(QPen(line, line_px * k, Qt.PenStyle.SolidLine if fill is None else Qt.PenStyle.DashLine))
+        painter.setBrush(fill if fill is not None else Qt.BrushStyle.NoBrush)
+        for a in self._areas:
+            painter.drawPath(a)
+        font = QFont("Segoe UI", 10, QFont.Weight.Bold)
+        font.setPixelSize(max(1, int(label_px * k)))
+        painter.setFont(font)
+        for i, a in enumerate(self._areas, 1):
+            r = a.boundingRect()
+            d = label_px * k * 1.5
+            badge = QRectF(r.left() + 0.15 * d, r.top() + 0.15 * d, d, d)
+            painter.setPen(QPen(QColor(0, 0, 0), max(1.0, 0.12 * label_px) * k))
+            painter.setBrush(line)
+            painter.drawEllipse(badge)
+            painter.setPen(QColor(0, 0, 0))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, str(i))
+        painter.restore()
+
+    def get_area_mask(self) -> Optional[Image.Image]:
+        """White = edit areas, black = keep. Same size as the livery. None without areas."""
+        if self._base_image is None or not self._areas:
+            return None
+        w, h = self._base_image.size
+        img = QImage(w, h, QImage.Format.Format_Grayscale8)
+        img.fill(QColor(0, 0, 0))
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.scale(w / self._canvas_size, h / self._canvas_size)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        for a in self._areas:
+            p.drawPath(a)
+        p.end()
+        bpl = img.bytesPerLine()
+        return Image.frombuffer("L", (w, h), bytes(img.constBits()), "raw", "L", bpl, 1).copy()
+
+    def get_area_guide(self) -> Optional[Image.Image]:
+        """The livery with the areas outlined and numbered in magenta (for the AI to match notes to areas)."""
+        if self._base_image is None or not self._areas:
+            return None
+        rgb = self._base_image.convert("RGB")
+        w, h = rgb.size
+        img = QImage(rgb.tobytes("raw", "RGB"), w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        side = min(w, h)
+        self._paint_areas(p, w, h, None, GUIDE_LINE, max(3.0, side / 400), max(24.0, side / 28))
+        p.end()
+        return Image.frombuffer("RGB", (w, h), bytes(img.constBits()), "raw", "RGB", img.bytesPerLine(), 1).copy()
 
     def get_annotated_image(self) -> Optional[Image.Image]:
         """
@@ -217,7 +346,7 @@ class AnnotationCanvas(QWidget):
         self.pen_size = max(4, min(size, 128))
 
     def _update_cursor(self) -> None:
-        if self.active_tool in (ToolType.PEN, ToolType.ARROW, ToolType.RECT):
+        if self.active_tool in (ToolType.PEN, ToolType.ARROW, ToolType.RECT, ToolType.LASSO):
             self.setCursor(Qt.CursorShape.CrossCursor)
         elif self.active_tool == ToolType.TEXT:
             self.setCursor(Qt.CursorShape.IBeamCursor)
@@ -269,6 +398,15 @@ class AnnotationCanvas(QWidget):
             self._handle_text_tool(c_pt)
             return
 
+        if self.active_tool == ToolType.LASSO:
+            mods = event.modifiers()
+            self._lasso_mode = ("subtract" if mods & Qt.KeyboardModifier.AltModifier else
+                                "add" if mods & Qt.KeyboardModifier.ShiftModifier else "new")
+            self._is_drawing = True
+            self._lasso_pts = [QPointF(c_pt)]
+            self.update()
+            return
+
         self._save_undo()
         self._is_drawing = True
         self._start_canvas_pt = c_pt
@@ -289,6 +427,11 @@ class AnnotationCanvas(QWidget):
 
         self._current_canvas_pt = c_pt
 
+        if self.active_tool == ToolType.LASSO:
+            self._lasso_pts.append(QPointF(c_pt))
+            self.update()
+            return
+
         if self.active_tool == ToolType.PEN:
             self._draw_pen_stroke(self._last_canvas_pt, c_pt)
             self._last_canvas_pt = c_pt
@@ -307,6 +450,12 @@ class AnnotationCanvas(QWidget):
             return
 
         self._is_drawing = False
+        if self.active_tool == ToolType.LASSO:
+            pts, self._lasso_pts = self._lasso_pts, []
+            self.add_area_polygon(pts, self._lasso_mode)
+            self._current_canvas_pt = None
+            self.update()
+            return
         c_pt = self._widget_to_canvas(event.pos()) or self._current_canvas_pt
 
         if c_pt and self._start_canvas_pt:
@@ -471,6 +620,19 @@ class AnnotationCanvas(QWidget):
         # 3. Annotation Layer (if enabled)
         if self._show_annotations:
             painter.drawImage(rect, self._overlay_image)
+
+            # Edit areas (lasso) + the lasso being drawn
+            if self._areas:
+                painter.save()
+                painter.translate(rect.topLeft())
+                self._paint_areas(painter, rect.width(), rect.height(), AREA_FILL, AREA_LINE, 1.5, 13)
+                painter.restore()
+            if self._is_drawing and self.active_tool == ToolType.LASSO and len(self._lasso_pts) > 1:
+                colour = QColor(255, 90, 90) if self._lasso_mode == "subtract" else AREA_LINE
+                painter.setPen(QPen(colour, 1.5, Qt.PenStyle.DashLine))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawPolyline(QPolygonF([QPointF(self._canvas_to_widget(p.toPoint()))
+                                                for p in self._lasso_pts]))
 
             # 4. Live interactive preview during drag (Arrow / Rect)
             if self._is_drawing and self._start_canvas_pt and self._current_canvas_pt:

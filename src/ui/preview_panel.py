@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 from src.ui.widgets.annotation_canvas import AnnotationCanvas, ToolType
 from src.ui.widgets.preview_thumbnail_box import PreviewThumbnailBox
 from src.core.config import config
-from src.utils.constants import DEFAULT_FINISH, FINISH_ALPHA_MAP, normalize_finish
+from src.utils.constants import DEFAULT_FINISH, FINISH_ALPHA_MAP, SEARCH_ON_TYPES, normalize_finish
 
 
 class LiveryRevision:
@@ -40,6 +40,9 @@ class LiveryRevision:
         self.label = label
         self.committed = False
         self.project = None  # layered Paint Editor project (ProjectData) if this version was hand-painted
+        # Nano Banana 3 interaction that produced this version: the next AI refinement continues that conversation
+        # (previous_interaction_id) instead of starting from scratch. None for hand-painted / loaded / older models.
+        self.interaction_id: Optional[str] = None
 
 
 class PreviewPanel(QGroupBox):
@@ -270,11 +273,26 @@ class PreviewPanel(QGroupBox):
         )
         refine_lay.addWidget(self.notes_input, 1)
         layout.addWidget(self.refine_row)
+        self._notes_placeholder = self.notes_input.placeholderText()
+        self.canvas.areasChanged.connect(self._on_areas_changed)
         self.refine_row.hide()
 
-        # 7. Main action row: Generate (primary) + Copy for Other AI (secondary)
+        # 7. Main action row: logo search tick box + Generate (primary) + Copy for Other AI (secondary)
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
+
+        # Google Web + Image Search for every AI request (generate, refine, area edits). Off by default: it roughly
+        # doubles the time per request, and only helps when the brief names real sponsors / teams / logos.
+        self.check_search = QCheckBox("🔎 Look up real logos")
+        self.check_search.setToolTip(
+            "Let the AI search Google (web + images) for real sponsor logos, team colours and reference photos.\n"
+            "Turn on when your notes name real brands (e.g. 'add the Shell logo'). Slower: about twice as long "
+            "per request.")
+        self.check_search.setStyleSheet("color: #b0b8c6; font-size: 11px;")
+        self.check_search.setChecked(bool(config.get("ai_search_types", [])))
+        self.check_search.toggled.connect(
+            lambda on: config.set("ai_search_types", list(SEARCH_ON_TYPES) if on else []))
+        btn_row.addWidget(self.check_search, 0)
 
         self.btn_generate = QPushButton("⚡ Generate Livery")
         self.btn_generate.setFixedHeight(36)
@@ -388,6 +406,10 @@ class PreviewPanel(QGroupBox):
             ("🔲 Box", ToolType.RECT, "Draw rectangular highlight box"),
             ("🔤 Text", ToolType.TEXT, "Place text callout note on texture"),
             ("🧹 Eraser", ToolType.ERASER, "Erase annotations"),
+            ("⭕ Area", ToolType.LASSO,
+             "Lasso the areas the AI may change - everything else stays exactly as it is (Nano Banana 3).\n"
+             "Drag: new area  ·  Shift+drag: add another area  ·  Alt+drag: cut a piece out.\n"
+             "Areas are numbered: in the notes write e.g. '1: change the number to 44   2: add a Shell logo'."),
         ]
 
         for label, tool_type, tip in tools:
@@ -550,6 +572,26 @@ class PreviewPanel(QGroupBox):
         self.preview_box.set_auto_texture(rev.image)
         self.revisionChanged.emit()
 
+    def _refine_label(self) -> str:
+        n = self.canvas.area_count()
+        if n == 0:
+            return "🔄 Refine with AI"
+        return f"🎯 Edit {n} area{'s' if n > 1 else ''} with AI"
+
+    def _on_areas_changed(self, n: int):
+        if n == 0:
+            self.notes_input.setPlaceholderText(self._notes_placeholder)
+        elif n == 1:
+            self.notes_input.setPlaceholderText(
+                "What should change inside the marked area? Only that area is repainted "
+                "(e.g. 'change the number to 44, same style')")
+        else:
+            self.notes_input.setPlaceholderText(
+                f"One line per area, using its number - only the {n} marked areas are repainted "
+                "(e.g. '1: change the number to 44   2: add a white star')")
+        if self.btn_refine.text() != "🔄 Refining...":
+            self.btn_refine.setText(self._refine_label())
+
     def _on_refine_clicked(self):
         notes = self.notes_input.toPlainText().strip()
         self.refineRequested.emit(notes)
@@ -561,12 +603,15 @@ class PreviewPanel(QGroupBox):
     def set_wireframe(self, wf: Optional[Image.Image]):
         self.canvas.set_wireframe(wf)
 
-    def set_generated_image(self, image: Image.Image, is_refinement: bool = False, notes: str = ""):
-        """Called when AI generation completes."""
+    def set_generated_image(self, image: Image.Image, is_refinement: bool = False, notes: str = "",
+                            interaction_id: Optional[str] = None):
+        """Called when AI generation completes. interaction_id: the Nano Banana 3 request that made it, so the next
+        refinement of this version can continue that conversation."""
         if is_refinement and self.revisions:
             self.add_revision(image, notes=notes)
         else:
             self.reset_revisions(image, label="v1 (Initial)")
+        self.revisions[self.current_rev_idx].interaction_id = interaction_id
 
     def get_generated_image(self) -> Optional[Image.Image]:
         """Returns current active revision's clean texture image."""
@@ -645,7 +690,7 @@ class PreviewPanel(QGroupBox):
                 self.btn_generate.setText("⚡ Generating...")
         else:
             self.btn_generate.setText("⚡ Generate Livery")
-            self.btn_refine.setText("🔄 Refine with AI")
+            self.btn_refine.setText(self._refine_label())
 
     # ==========================================================================
     # Styles
