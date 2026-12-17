@@ -75,6 +75,9 @@ class PreviewParams:
     mirror: bool = False      # flip horizontally (mirrors lettering too!)
     edge_softness: float = 1.0  # px of extra feathering on the matte
     fill_gaps: bool = True      # fill holes enclosed by the car (windows, rims) with the screenshot's pixels
+    # Reference framing: the car is fitted into this box (canvas px: x0, y0, x1, y1 - the car's box in a reference
+    # preview, see reference_box) instead of the default frame - centred across it, wheels on its bottom edge.
+    fit_box: Optional[Tuple[int, int, int, int]] = None
     width: int = PREVIEW_WIDTH
     height: int = PREVIEW_HEIGHT
 
@@ -341,13 +344,21 @@ def compose_preview(image: Image.Image, analysis: CarAnalysis, params: Optional[
     car = car.crop((bb[0], bb[1], bb[2], bb[3]))
 
     cw, ch = car.size
-    fit = min(FRAME_MAX_WIDTH * p.width / cw, FRAME_MAX_HEIGHT * p.height / ch)
+    if p.fit_box is not None:
+        fx0, fy0, fx1, fy1 = p.fit_box
+        fit = min(max(1, fx1 - fx0) / cw, max(1, fy1 - fy0) / ch)
+    else:
+        fit = min(FRAME_MAX_WIDTH * p.width / cw, FRAME_MAX_HEIGHT * p.height / ch)
     scale = fit * max(0.05, p.scale)
     nw, nh = max(1, round(cw * scale)), max(1, round(ch * scale))
     car = car.resize((nw, nh), Image.Resampling.LANCZOS).convert("RGBA")
 
-    x = round((p.width - nw) / 2 + p.offset_x * p.width)
-    y = round(FRAME_BOTTOM * p.height - nh + p.offset_y * p.height)
+    if p.fit_box is not None:
+        x = round((fx0 + fx1 - nw) / 2 + p.offset_x * p.width)
+        y = round(fy1 - nh + p.offset_y * p.height)
+    else:
+        x = round((p.width - nw) / 2 + p.offset_x * p.width)
+        y = round(FRAME_BOTTOM * p.height - nh + p.offset_y * p.height)
     if p.scale <= 1.0 and p.offset_y == 0:
         y = min(y, p.height - nh)  # never cut the wheels off at default settings
         y = max(y, 0)
@@ -1264,7 +1275,7 @@ class DebugRun:
     latest_run.txt names the newest folder. Older runs beyond DEBUG_KEEP_RUNS are deleted.
     """
 
-    def __init__(self):
+    def __init__(self, title: str = "AI green-screen run"):
         import shutil
         import time
         self.dir = None
@@ -1289,7 +1300,7 @@ class DebugRun:
             d.mkdir(parents=True)
             self.dir = d
             (base / "latest_run.txt").write_text(str(d) + "\n", encoding="utf-8")
-            self.line(f"AI green-screen run {time.strftime('%Y-%m-%d %H:%M:%S')}")
+            self.line(f"{title} {time.strftime('%Y-%m-%d %H:%M:%S')}")
         except Exception as e:
             print(f"[preview_debug] could not create the debug folder: {e!r}")
 
@@ -1380,3 +1391,201 @@ def decode_gemini_mask(mask_str, box, size) -> Optional[np.ndarray]:
 
 def with_params(p: PreviewParams, **changes) -> PreviewParams:
     return replace(p, **changes)
+
+
+# ---------------------------------------------------------------------------------------------
+# Re-render like a reference preview (Nano Banana 3)
+# ---------------------------------------------------------------------------------------------
+# A screenshot is only as good as its camera angle. Here the image model gets a reference preview of the same car
+# (e.g. a 3D-rendered one from a skin pack) as a POSE GUIDE, the screenshot of the new livery and the livery's flat
+# texture sheet, and draws the new livery in the reference's pose on a transparent background. The result is then
+# placed into the reference's own car box (PreviewParams.fit_box), so every preview of that car lines up.
+# The guide is sent grey and slightly blurred so the reference's own livery doesn't leak into the result.
+
+RESTAGE_ASPECT = "21:9"          # closest Gemini ratio to the 8:3 preview; the guide is padded to it
+RESTAGE_SEND_LONG_SIDE = 2048    # screenshot / sheet are scaled down to this before sending
+REFERENCE_MIN_TRANSPARENT = 0.15  # a reference needs this much transparent background to give a car box
+
+RESTAGE_PROMPT = (
+    "Make the in-game menu preview picture for a car livery in the racing game Automobilista 2.\n\n"
+    "POSE GUIDE (first image): a grey picture of this same car model, taken from the preview pictures of this car. "
+    "It shows ONLY the camera: viewing angle, camera height, perspective, which way the car faces, how big the car is "
+    "in the frame and where it sits. Its markings are not the livery - ignore them completely.\n"
+    "SCREENSHOT (second image): the real car with the livery to show, captured in the game.\n"
+    "LIVERY SHEET (third image, when given): the flat texture sheet the livery is painted from. Use it only to see "
+    "the paint on parts of the car the screenshot does not show.\n\n"
+    "Draw the car from the screenshot, with its livery, exactly in the pose of the pose guide: same camera angle, "
+    "height and perspective, facing the same way, same size and position in the frame.\n"
+    "The livery must stay exactly as it is: same colours, same sponsor logos, same text and numbers, same fonts, "
+    "same positions and sizes on the bodywork. Do not redraw, restyle, simplify, translate, swap, add or remove any "
+    "logo or lettering. Where a part is visible in neither the screenshot nor the livery sheet, keep it plain in "
+    "the surrounding colour instead of inventing a design.\n"
+    "Keep the car model exactly as in the screenshot: body shape, wheels, rims, tyres, wings, mirrors, roll hoop. "
+    "Clean, even studio lighting like the pose guide, no motion blur, no lens flare.\n"
+    "Background: fully transparent. No floor, no shadow, no ground reflection, no text, no border - only the car."
+)
+
+
+def restage_prompt() -> str:
+    """The re-render prompt; override with config key `restage_prompt`."""
+    custom = config_get("restage_prompt")
+    return custom.strip() if isinstance(custom, str) and custom.strip() else RESTAGE_PROMPT
+
+
+def load_reference(path) -> Image.Image:
+    """A reference preview (PNG / DDS / ...) as RGBA at the preview size (centre-cropped, never stretched)."""
+    from src.core.image_io import load_any_image
+    from src.core.image_processor import ImageProcessor
+    return ImageProcessor.generate_preview_thumbnail(load_any_image(path).convert("RGBA"))
+
+
+def reference_box(reference: Image.Image) -> Optional[Tuple[int, int, int, int]]:
+    """The car's box in a reference preview (canvas px, x1/y1 exclusive), or None when the reference has no
+    transparent background to tell the car from (then it can't be used for framing)."""
+    ref = reference.convert("RGBA")
+    if ref.size != (PREVIEW_WIDTH, PREVIEW_HEIGHT):
+        from src.core.image_processor import ImageProcessor
+        ref = ImageProcessor.generate_preview_thumbnail(ref)
+    a = np.asarray(ref)[:, :, 3]
+    if (a < 16).mean() < REFERENCE_MIN_TRANSPARENT:
+        return None
+    return _bbox(a > 8)
+
+
+def pose_guide(reference: Image.Image) -> Image.Image:
+    """The reference as a grey, slightly blurred 'clay' picture padded to RESTAGE_ASPECT: keeps the car's shape
+    and shading (the pose) but not its colours, logos or numbers."""
+    from PIL import ImageFilter
+    ref = reference.convert("RGBA")
+    if ref.size != (PREVIEW_WIDTH, PREVIEW_HEIGHT):
+        from src.core.image_processor import ImageProcessor
+        ref = ImageProcessor.generate_preview_thumbnail(ref)
+    # Heavily blurred brightness, squeezed into a narrow mid-grey range, on a crisp outline: the 3D form and
+    # the wheels' shading stay, the reference's checkers, logos and numbers wash out (they leaked into redraws).
+    k = ref.width / 2048
+    lum = np.asarray(ref.convert("L").filter(ImageFilter.GaussianBlur(9 * k))).astype(np.float32)
+    grey = Image.fromarray(np.clip(118 + 0.30 * (lum - 128), 0, 255).astype(np.uint8), "L")
+    W = ref.width
+    H = round(W * 9 / 21)
+    canvas = Image.new("RGB", (W, H), (232, 232, 232))
+    clay = Image.merge("RGB", (grey, grey, grey))
+    canvas.paste(clay, (0, (H - ref.height) // 2), ref.getchannel("A"))
+    return canvas
+
+
+def _send_size(img: Image.Image) -> Image.Image:
+    out = img.copy()
+    if max(out.size) > RESTAGE_SEND_LONG_SIDE:
+        out.thumbnail((RESTAGE_SEND_LONG_SIDE, RESTAGE_SEND_LONG_SIDE), Image.Resampling.LANCZOS)
+    return out
+
+
+def alpha_from_plain_background(rgb: np.ndarray) -> np.ndarray:
+    """Matte for a car drawn on a flat background (when the model ignored 'transparent'): the colour along the
+    image border is the key, and only key-coloured areas connected to the border become transparent, so car parts
+    that happen to share the background colour stay."""
+    H, W = rgb.shape[:2]
+    b = max(2, int(0.01 * min(H, W)))
+    border = np.concatenate([rgb[:b].reshape(-1, 3), rgb[-b:].reshape(-1, 3),
+                             rgb[:, :b].reshape(-1, 3), rgb[:, -b:].reshape(-1, 3)]).astype(np.float32)
+    key = np.median(border, axis=0)
+    dist = np.sqrt(((rgb.astype(np.float32) - key) ** 2).sum(axis=2))
+    low = (dist < 40).astype(np.uint8)
+    n, labels = cv2.connectedComponents(low, connectivity=4)
+    edge_labels = set(np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))) - {0}
+    bg = np.isin(labels, list(edge_labels)) & (low > 0)
+    bg = cv2.dilate(bg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    alpha = np.ones((H, W), np.float32)
+    alpha[bg] = np.clip((dist[bg] - 14.0) / 26.0, 0, 1)
+    return alpha
+
+
+def _keep_car_pieces(alpha: np.ndarray) -> np.ndarray:
+    """Drops specks the model left around the car (keeps pieces at least 2 % of the biggest one)."""
+    solid = (alpha > 0.5).astype(np.uint8)
+    n, labels, st, _ = cv2.connectedComponentsWithStats(solid, connectivity=8)
+    if n <= 2:
+        return alpha
+    areas = st[1:, cv2.CC_STAT_AREA]
+    keep = np.zeros(n, bool)
+    keep[1:] = areas >= 0.02 * areas.max()
+    near = cv2.dilate(keep[labels].astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # soft edges of kept pieces
+    return np.where(near, alpha, 0.0).astype(np.float32)
+
+
+def restage_like_reference(screenshot: Image.Image, reference: Image.Image, api_key: str,
+                           livery_sheet: Optional[Image.Image] = None, model: Optional[str] = None,
+                           progress: ProgressFn = None) -> Tuple[Image.Image, str]:
+    """
+    ONE image request (Nano Banana 3 by default - config `restage_model`, else the app's `ai_model`): pose guide
+    made from `reference` + screenshot (+ livery sheet) -> the car in the reference's pose with a transparent
+    background. Returns (RGBA image of the car, cropped to it, info). Sent / returned images and the prompt are
+    saved to cache/preview_debug/runs/<time>/.
+    """
+    import time
+
+    from src.core.ai_engine import AIEngine
+
+    say = progress or (lambda _m: None)
+    chosen = config_get("restage_model") or config_get("ai_model") or None
+    model = model or (chosen.strip() if isinstance(chosen, str) and chosen.strip() else None)
+    guide = pose_guide(reference)
+    shot = _send_size(screenshot.convert("RGB"))
+    prompt = restage_prompt()
+    contents: list = [prompt, "POSE GUIDE:", guide, "SCREENSHOT:", shot]
+    sheet = None
+    if livery_sheet is not None:
+        sheet = _send_size(livery_sheet.convert("RGB"))  # body alpha is the gloss mask, not transparency
+        contents += ["LIVERY SHEET:", sheet]
+
+    log = DebugRun("AI preview re-render run")
+    log.save("sent_pose_guide.png", guide)
+    log.save("sent_screenshot.png", shot)
+    if sheet is not None:
+        log.save("sent_livery_sheet.jpg", sheet, quality=90)
+    log.line(f"model: {model or 'app default'}; aspect {RESTAGE_ASPECT}; background transparent; "
+             f"images: guide {guide.size}, screenshot {shot.size}, sheet {sheet.size if sheet else 'none'}")
+    log.line("prompt:\n" + prompt + "\n")
+
+    engine = AIEngine(api_key)
+    say(f"Asking {model or 'Nano Banana 3'} to redraw the car like the reference (30-90 s)...")
+    t0 = time.time()
+    try:
+        img = engine._run_image_request(
+            contents, system_instruction="", target_resolution=0, model_name=model, sizes=("2K", None),
+            label="preview re-render", aspect_ratio=RESTAGE_ASPECT, postprocess=lambda im: im,
+            background="transparent", use_search=False)
+    except Exception as e:
+        log.line(f"ERROR after {time.time() - t0:.0f}s: {str(e)[:500]}")
+        raise
+    log.line(f"got {img.size[0]}x{img.size[1]} {img.mode} in {time.time() - t0:.0f}s")
+    log.save("returned_by_gemini.png", img)
+
+    rgba = np.asarray(img.convert("RGBA"))
+    rgb = rgba[:, :, :3]
+    alpha = rgba[:, :, 3].astype(np.float32) / 255.0
+    if (alpha < 0.06).mean() >= 0.05:
+        how = "transparent background from the model"
+    else:
+        alpha = alpha_from_plain_background(rgb)
+        how = "background keyed out locally (the model sent no transparency)"
+    alpha = _keep_car_pieces(alpha)
+    log.line(how)
+    log.save("matte.png", Image.fromarray((alpha * 255).astype(np.uint8)))
+    bb = _bbox(alpha > 0.03)
+    if bb is None:
+        raise RuntimeError("The AI picture came back without a car in it - try again.")
+    out = np.dstack([rgb, (alpha * 255).astype(np.uint8)])[bb[1]:bb[3], bb[0]:bb[2]]
+    car = Image.fromarray(np.ascontiguousarray(out), "RGBA")
+    log.save("car.png", car)
+    return car, f"{model or 'app image model'}, {how}, {time.time() - t0:.0f} s"
+
+
+def analysis_from_render(car: Image.Image) -> Tuple[Image.Image, CarAnalysis]:
+    """(source RGB, CarAnalysis) for compose_preview from a re-rendered car (already level and cut out)."""
+    arr = np.asarray(car.convert("RGBA"))
+    alpha = arr[:, :, 3].astype(np.float32) / 255.0
+    src = Image.fromarray(np.ascontiguousarray(arr[:, :, :3]), "RGB")
+    analysis = CarAnalysis(alpha=alpha, method="AI re-render like the reference", box=_bbox(alpha > 0.5),
+                           closed_cockpit=False)  # windows are drawn by the model - never fill from the source
+    return src, analysis

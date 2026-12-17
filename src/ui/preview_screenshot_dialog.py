@@ -3,6 +3,11 @@
 
 Load an AMS2 screenshot of the finished livery -> the car is found (Gemini), cut out, levelled and placed on a
 transparent 2048x768 canvas -> fine-tune -> save as PNG and/or use it as the livery's in-game preview.
+
+Reference (per car, remembered): a preview of the same car to copy, e.g. a 3D-rendered one from a skin pack.
+"Match reference framing" puts the car into the reference's car box, the ghost shows the reference see-through
+over the result, and "Redraw like reference" asks Nano Banana 3 to draw the screenshot's livery in the reference's
+pose (one request, see preview_builder.restage_like_reference).
 """
 
 from pathlib import Path
@@ -65,6 +70,26 @@ class AnalyseWorker(QThread):
                 ai_hints=self.ai_hints,
             )
             self.done.emit(result)
+        except Exception as e:
+            self.failed.emit(str(e))
+
+
+class RestageWorker(QThread):
+    progress = Signal(str)
+    done = Signal(object, str)   # car RGBA image, info
+    failed = Signal(str)
+
+    def __init__(self, screenshot: Image.Image, reference: Image.Image, sheet: Optional[Image.Image], parent=None):
+        super().__init__(parent)
+        self.screenshot = screenshot
+        self.reference = reference
+        self.sheet = sheet
+
+    def run(self):
+        try:
+            car, info = pb.restage_like_reference(self.screenshot, self.reference, config.api_key,
+                                                  livery_sheet=self.sheet, progress=self.progress.emit)
+            self.done.emit(car, info)
         except Exception as e:
             self.failed.emit(str(e))
 
@@ -337,7 +362,13 @@ class PreviewView(QLabel):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self._img: Optional[Image.Image] = None
         self._pix: Optional[QPixmap] = None
+        self._ghost: Optional[QPixmap] = None
         self._bg = 0
+
+    def set_ghost(self, img: Optional[Image.Image]):
+        """A reference preview drawn see-through over the result, to check the two line up."""
+        self._ghost = pil_to_qpixmap(img) if img is not None else None
+        self.update()
 
     def heightForWidth(self, w: int) -> int:
         return int(w * PREVIEW_HEIGHT / PREVIEW_WIDTH)
@@ -371,6 +402,11 @@ class PreviewView(QLabel):
         if self._pix is not None:
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawPixmap(r, self._pix)
+        if self._ghost is not None:
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setOpacity(0.38)
+            painter.drawPixmap(r, self._ghost)
+            painter.setOpacity(1.0)
         painter.setPen(QPen(QColor("#4b5160"), 1))
         painter.drawRect(r.adjusted(0, 0, -1, -1))
         painter.end()
@@ -379,8 +415,16 @@ class PreviewView(QLabel):
 class PreviewFromScreenshotDialog(QDialog):
     """Returns the finished preview in `result_image` when accepted ("Use as In-Game Preview")."""
 
-    def __init__(self, parent: Optional[QWidget] = None, screenshot_path: Optional[Path] = None):
+    def __init__(self, parent: Optional[QWidget] = None, screenshot_path: Optional[Path] = None,
+                 car_folder: str = "", livery_sheet: Optional[Image.Image] = None):
         super().__init__(parent)
+        self._car = (car_folder or "").strip()
+        self._sheet = livery_sheet
+        self._reference: Optional[Image.Image] = None
+        self._ref_box = None
+        self._ref_path: Optional[Path] = None
+        self._compose_src: Optional[Image.Image] = None   # what compose_preview cuts from: screenshot or AI redraw
+        self._restage_worker: Optional[RestageWorker] = None
         self.setWindowTitle(f"Preview from Screenshot  -  {PREVIEW_WIDTH} x {PREVIEW_HEIGHT}, transparent")
         self.setMinimumSize(980, 680)
         self.setAcceptDrops(True)
@@ -393,6 +437,7 @@ class PreviewFromScreenshotDialog(QDialog):
         self._recompose_timer = QTimer(self, singleShot=True, interval=90)
         self._recompose_timer.timeout.connect(self._recompose)
         self._build_ui()
+        self._load_saved_reference()
         self._set_controls_enabled(False)
         if screenshot_path:
             self.load_screenshot(Path(screenshot_path))
@@ -424,6 +469,55 @@ class PreviewFromScreenshotDialog(QDialog):
         self.lbl_status.setStyleSheet("color:#8c96a5;")
         top.addWidget(self.lbl_status)
         root.addLayout(top)
+
+        ref = QHBoxLayout()
+        ref.addWidget(QLabel("<b>Reference</b>" + (f" <span style='color:#8c96a5'>({self._car})</span>"
+                                                    if self._car else "") + ":"))
+        self.ref_thumb = QLabel()
+        self.ref_thumb.setFixedSize(120, round(120 * PREVIEW_HEIGHT / PREVIEW_WIDTH))
+        self.ref_thumb.setStyleSheet("background:#121418; border:1px solid #2e323b; color:#6b7280; font-size:10px;")
+        self.ref_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ref.addWidget(self.ref_thumb)
+        self.lbl_ref = QLabel("none")
+        self.lbl_ref.setStyleSheet("color:#8c96a5;")
+        ref.addWidget(self.lbl_ref)
+        self.btn_ref = QPushButton("Choose...")
+        self.btn_ref.setToolTip("A preview of this same car to copy - e.g. the 3D-rendered preview of a skin pack\n"
+                                "(PNG or DDS with a transparent background). Remembered for this car.")
+        self.btn_ref.clicked.connect(self._choose_reference)
+        ref.addWidget(self.btn_ref)
+        self.btn_ref_clear = QPushButton("✕")
+        self.btn_ref_clear.setToolTip("Stop using a reference for this car")
+        self.btn_ref_clear.setFixedWidth(28)
+        self.btn_ref_clear.clicked.connect(lambda: self._set_reference(None, remember=True))
+        ref.addWidget(self.btn_ref_clear)
+        self.chk_match = QCheckBox("Match its framing")
+        self.chk_match.setChecked(bool(config.get("preview_match_reference", True)))
+        self.chk_match.setToolTip("Puts the car exactly where the reference's car is (same size, same spot),\n"
+                                  "instead of the automatic framing.")
+        self.chk_match.toggled.connect(lambda on: (config.set("preview_match_reference", bool(on)), self._schedule()))
+        ref.addWidget(self.chk_match)
+        self.chk_ghost = QCheckBox("Ghost")
+        self.chk_ghost.setToolTip("Shows the reference see-through over the result, to check they line up.")
+        self.chk_ghost.toggled.connect(self._update_ghost)
+        ref.addWidget(self.chk_ghost)
+        ref.addStretch(1)
+        self.btn_restage = QPushButton("✨ Redraw like reference (AI)")
+        self.btn_restage.setToolTip(
+            "One Nano Banana 3 request: the reference (sent grey, as a pose guide), your screenshot and the\n"
+            "livery sheet go in; the car comes back drawn from the reference's camera angle with your livery,\n"
+            "on a transparent background. Check logos and text afterwards - it is still an AI drawing.")
+        self.btn_restage.setStyleSheet("QPushButton{background:#2f3b2c;border:1px solid #4b6b3f;color:#a5d6a7;"
+                                       "padding:4px 10px;}QPushButton:disabled{background:#2a2d34;color:#666;"
+                                       "border-color:#3a3e47;}")
+        self.btn_restage.clicked.connect(self._restage)
+        ref.addWidget(self.btn_restage)
+        self.btn_restage_prompt = QPushButton("✎")
+        self.btn_restage_prompt.setToolTip("See / edit the instruction sent with 'Redraw like reference'.")
+        self.btn_restage_prompt.setFixedWidth(28)
+        self.btn_restage_prompt.clicked.connect(self._edit_restage_prompt)
+        ref.addWidget(self.btn_restage_prompt)
+        root.addLayout(ref)
 
         mid = QHBoxLayout()
         left = QVBoxLayout()
@@ -517,6 +611,144 @@ class PreviewFromScreenshotDialog(QDialog):
                   self.btn_reset, self.btn_save, self.btn_use):
             w.setEnabled(on)
         self.btn_reanalyse.setEnabled(self._src is not None and self._box is not None)
+        self._update_restage_enabled()
+
+    def _busy(self) -> bool:
+        return any(w is not None and w.isRunning() for w in (self._worker, self._restage_worker))
+
+    def _update_restage_enabled(self):
+        ok = self._src is not None and self._reference is not None and bool(config.api_key) and not self._busy()
+        self.btn_restage.setEnabled(ok)
+        if not config.api_key:
+            self.btn_restage.setToolTip("Needs your Gemini API key (Settings).")
+
+    # reference --------------------------------------------------------------------------------
+    def _saved_references(self) -> dict:
+        refs = config.get("preview_reference_by_car", {}) or {}
+        return dict(refs) if isinstance(refs, dict) else {}
+
+    def _load_saved_reference(self):
+        path = self._saved_references().get(self._car) if self._car else None
+        if path and Path(path).is_file():
+            try:
+                self._set_reference(Path(path), remember=False)
+                return
+            except Exception as e:
+                print(f"[PreviewDialog] saved reference {path} could not be opened: {e}")
+        self._set_reference(None, remember=False)
+
+    def _choose_reference(self):
+        start = ""
+        if self._ref_path is not None:
+            start = str(self._ref_path.parent)
+        elif self._car:
+            car_dir = Path(config.ams2_overrides_path) / self._car
+            start = str(car_dir) if car_dir.is_dir() else ""
+        path, _ = QFileDialog.getOpenFileName(self, "Choose a Reference Preview", start,
+                                              "Previews (*.png *.dds *.webp *.jpg *.jpeg);;All Files (*.*)")
+        if not path:
+            return
+        try:
+            self._set_reference(Path(path), remember=True)
+        except Exception as e:
+            QMessageBox.critical(self, "Could not open", f"Failed to open the reference:\n{e}")
+            return
+        if self._ref_box is None:
+            QMessageBox.information(
+                self, "No transparent background",
+                "This reference has no transparent background, so the app can't tell where its car is:\n"
+                "'Match its framing' is off for it. It still works as a pose guide for 'Redraw like reference'.")
+
+    def _set_reference(self, path: Optional[Path], remember: bool):
+        if path is None:
+            self._reference, self._ref_box, self._ref_path = None, None, None
+        else:
+            img = pb.load_reference(path)
+            self._reference, self._ref_box, self._ref_path = img, pb.reference_box(img), path
+        if remember and self._car:
+            refs = self._saved_references()
+            if path is None:
+                refs.pop(self._car, None)
+            else:
+                refs[self._car] = str(path)
+            config.set("preview_reference_by_car", refs)
+        if self._reference is None:
+            self.ref_thumb.setPixmap(QPixmap())
+            self.ref_thumb.setText("no reference")
+            self.lbl_ref.setText("none" if self._car else "none (no car selected - won't be remembered)")
+        else:
+            from src.core.image_processor import ImageProcessor
+            flat = ImageProcessor.flatten_on(self._reference, (18, 20, 24)).convert("RGB")
+            self.ref_thumb.setPixmap(pil_to_qpixmap(flat).scaled(
+                self.ref_thumb.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            self.lbl_ref.setText(path.name + ("" if self._ref_box else "  (no transparency - framing off)"))
+        for w in (self.chk_match, self.chk_ghost, self.btn_ref_clear):
+            w.setEnabled(self._reference is not None)
+        self.chk_match.setEnabled(self._ref_box is not None)
+        self._update_restage_enabled()
+        self._update_ghost()
+        self._schedule()
+
+    def _update_ghost(self, *_):
+        self.result_view.set_ghost(self._reference if (self._reference is not None and self.chk_ghost.isChecked())
+                                   else None)
+
+    # AI redraw like the reference -------------------------------------------------------------
+    def _restage(self):
+        if self._src is None or self._reference is None or self._busy():
+            return
+        self._set_controls_enabled(False)
+        self.btn_open.setEnabled(False)
+        self.btn_restage.setEnabled(False)
+        self.lbl_status.setText("Redrawing like the reference...")
+        self._restage_worker = RestageWorker(self._src, self._reference, self._sheet, parent=self)
+        self._restage_worker.progress.connect(self.lbl_status.setText)
+        self._restage_worker.done.connect(self._on_restaged)
+        self._restage_worker.failed.connect(self._on_restage_failed)
+        self._restage_worker.finished.connect(self._update_restage_enabled)
+        self._restage_worker.start()
+
+    def _on_restaged(self, car: Image.Image, info: str):
+        src, analysis = pb.analysis_from_render(car)
+        self._compose_src = src
+        self._analysis = analysis
+        self.shot_view.set_analysis(None)
+        self._reset_sliders()
+        self.chk_fill.blockSignals(True)
+        self.chk_fill.setChecked(False)
+        self.chk_fill.blockSignals(False)
+        self.btn_open.setEnabled(True)
+        self._set_controls_enabled(True)
+        self.lbl_info.setText(f"AI redraw like the reference: {info}.\nCheck the logos and lettering against your "
+                              "livery - draw a box on the screenshot to go back to the plain cut-out.")
+        self.lbl_status.setText("Done - compare with the ghost, fine-tune if needed.")
+        self._recompose()
+
+    def _on_restage_failed(self, msg: str):
+        self.btn_open.setEnabled(True)
+        self._set_controls_enabled(self._analysis is not None)
+        self.lbl_status.setText("Redraw failed.")
+        QMessageBox.warning(self, "Couldn't redraw the car", msg[:600])
+
+    def _edit_restage_prompt(self):
+        from PySide6.QtWidgets import QDialogButtonBox, QPlainTextEdit
+        d = QDialog(self)
+        d.setWindowTitle("'Redraw like reference' prompt")
+        d.resize(700, 460)
+        lay = QVBoxLayout(d)
+        lay.addWidget(QLabel("Sent with the pose guide (reference in grey), your screenshot and the livery sheet."))
+        edit = QPlainTextEdit(pb.restage_prompt())
+        lay.addWidget(edit, 1)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+                              | QDialogButtonBox.StandardButton.RestoreDefaults)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        bb.button(QDialogButtonBox.StandardButton.RestoreDefaults).clicked.connect(
+            lambda: edit.setPlainText(pb.RESTAGE_PROMPT))
+        lay.addWidget(bb)
+        if d.exec():
+            text = edit.toPlainText().strip()
+            config.set("restage_prompt", "" if text == pb.RESTAGE_PROMPT.strip() else text)
 
     # loading ----------------------------------------------------------------------------------
     def _choose_file(self):
@@ -535,6 +767,7 @@ class PreviewFromScreenshotDialog(QDialog):
         self._src = img
         self._src_path = path
         self._analysis = None
+        self._compose_src = None
         self.shot_view.set_image(img)
         self.result_view.set_image(None)
         self._reset_sliders()
@@ -557,7 +790,7 @@ class PreviewFromScreenshotDialog(QDialog):
 
     # analysis ---------------------------------------------------------------------------------
     def _analyse(self, fresh: bool, box_hint=None):
-        if self._src is None or (self._worker is not None and self._worker.isRunning()):
+        if self._src is None or self._busy():
             return
         if box_hint is None:
             self.lbl_status.setText("Draw a box around the car first.")
@@ -572,6 +805,7 @@ class PreviewFromScreenshotDialog(QDialog):
         self._worker.progress.connect(self.lbl_status.setText)
         self._worker.done.connect(self._on_analysis)
         self._worker.failed.connect(self._on_failed)
+        self._worker.finished.connect(self._update_restage_enabled)
         self._worker.start()
 
     def _edit_prompt(self):
@@ -604,6 +838,7 @@ class PreviewFromScreenshotDialog(QDialog):
 
     def _on_analysis(self, analysis: "pb.CarAnalysis"):
         self._analysis = analysis
+        self._compose_src = self._src
         if analysis.closed_cockpit is not None:
             self.chk_fill.blockSignals(True)
             self.chk_fill.setChecked(bool(analysis.closed_cockpit))
@@ -636,6 +871,7 @@ class PreviewFromScreenshotDialog(QDialog):
             mirror=self.chk_mirror.isChecked(),
             edge_softness=self.sld_soft.value() / 10.0,
             fill_gaps=self.chk_fill.isChecked(),
+            fit_box=self._ref_box if (self._ref_box is not None and self.chk_match.isChecked()) else None,
         )
 
     def _schedule(self, *_):
@@ -643,9 +879,10 @@ class PreviewFromScreenshotDialog(QDialog):
             self._recompose_timer.start()
 
     def _recompose(self):
-        if self._src is None or self._analysis is None:
+        src = self._compose_src if self._compose_src is not None else self._src
+        if src is None or self._analysis is None:
             return
-        self.result_image = pb.compose_preview(self._src, self._analysis, self.params())
+        self.result_image = pb.compose_preview(src, self._analysis, self.params())
         self.result_view.set_image(self.result_image)
 
     def _reset_sliders(self):
@@ -686,16 +923,16 @@ class PreviewFromScreenshotDialog(QDialog):
 
     def done(self, result: int):
         # a Gemini request can't be cancelled - let it finish in the background instead of killing the thread
-        w = self._worker
-        if w is not None and w.isRunning():
-            for sig in (w.progress, w.done, w.failed):
-                try:
-                    sig.disconnect()
-                except (RuntimeError, TypeError):
-                    pass
-            w.setParent(None)
-            _RUNNING.add(w)
-            w.finished.connect(lambda: _RUNNING.discard(w))
+        for w in (self._worker, self._restage_worker):
+            if w is not None and w.isRunning():
+                for sig in (w.progress, w.done, w.failed, w.finished):
+                    try:
+                        sig.disconnect()
+                    except (RuntimeError, TypeError):
+                        pass
+                w.setParent(None)
+                _RUNNING.add(w)
+                w.finished.connect(lambda w=w: _RUNNING.discard(w))
         super().done(result)
 
 

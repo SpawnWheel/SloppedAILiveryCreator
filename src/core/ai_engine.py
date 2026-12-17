@@ -759,6 +759,11 @@ class AIEngine:
                             elif use_thinking and is_refusal(m, "think"):
                                 print(f"[AIEngine] {current_model} refused the thinking level ({m[:120]}) - sending without")
                                 use_thinking = False
+                            elif via_interactions and background and is_refusal(m, "background"):
+                                # transparent output refused: ask for a normal image (callers key the background)
+                                print(f"[AIEngine] {current_model} refused background={background} ({m[:120]}) - "
+                                      "sending without")
+                                background = None
                             else:
                                 raise
                     if via_interactions:

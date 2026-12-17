@@ -210,7 +210,17 @@ class PreviewThumbnailBox(QFrame):
         """Opens the 'Preview from Screenshot' tool; its result becomes the custom preview."""
         from src.ui.preview_screenshot_dialog import PreviewFromScreenshotDialog
 
-        dlg = PreviewFromScreenshotDialog(self.window(), screenshot_path=screenshot_path)
+        # the car (its reference preview is remembered per car) and the livery sheet (shows the AI redraw the
+        # paint on sides the screenshot doesn't)
+        car = ""
+        panel = getattr(self.window(), "deployment_panel", None)
+        if panel is not None and hasattr(panel, "get_car_folder"):
+            try:
+                car = panel.get_car_folder() or ""
+            except Exception:
+                car = ""
+        dlg = PreviewFromScreenshotDialog(self.window(), screenshot_path=screenshot_path,
+                                          car_folder=car, livery_sheet=self._current_texture)
         if dlg.exec() and dlg.result_image is not None:
             self.set_custom_preview(dlg.result_image)
 
