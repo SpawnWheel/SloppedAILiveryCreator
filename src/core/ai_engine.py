@@ -1028,17 +1028,104 @@ class AIEngine:
     # areas and they all come back in one turn.
     MASK_EDIT_MAX = 2048
     MASK_EDIT_MIN = 512
+    # Whole-livery view sent with an area edit (lettering on a 4K sheet stays readable at 1536) and the longest side
+    # of a reference image. Both go as JPEG: a 1536 px livery PNG is several MB, the JPEG a few hundred KB.
+    CONTEXT_MAX = 1536
+    REFERENCE_MAX = 1536
+
+    @staticmethod
+    def _image_block(img: Image.Image, max_side: int) -> dict:
+        """An untagged Interactions image block: scaled to max_side, flattened on white, sent as JPEG."""
+        im = img
+        if im.mode in ("RGBA", "LA", "P"):
+            im = im.convert("RGBA")
+            flat = Image.new("RGB", im.size, (255, 255, 255))
+            flat.paste(im, mask=im.getchannel("A"))
+            im = flat
+        else:
+            im = im.convert("RGB")
+        if max(im.size) > max_side:
+            im = im.copy()
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=92)
+        return {"type": "image", "mime_type": "image/jpeg", "data": buf.getvalue()}
+
+    @classmethod
+    def area_context_overview(cls, sheet: Image.Image, box: Tuple[int, int, int, int]) -> Image.Image:
+        """The whole sheet scaled to CONTEXT_MAX with the edit crop `box` framed in cyan."""
+        im = sheet.convert("RGB").copy()
+        k = min(1.0, cls.CONTEXT_MAX / max(im.size))
+        if k < 1.0:
+            im = im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.Resampling.LANCZOS)
+        x0, y0, x1, y1 = (round(v * k) for v in box)
+        lw = max(3, round(max(im.size) / 300))
+        ImageDraw.Draw(im).rectangle([x0, y0, x1 - 1, y1 - 1], outline=(0, 230, 255), width=lw)
+        return im
 
     @staticmethod
     def build_area_system_instruction() -> str:
         return (
             "You are a professional race livery designer for the sim racing game Automobilista 2. You edit part of a "
             "flat 2D livery texture sheet. Change only the white areas of the mask, exactly as asked; everything "
-            "outside them stays as it is. The result is a flat texture, never a 3D render of a car.\n\n"
+            "outside them stays as it is. New or changed artwork matches the style of the rest of the livery "
+            "(fonts, colours, outlines) unless the changes ask for something different. The result is a flat "
+            "texture, never a 3D render of a car.\n\n"
             + "Inside the areas, paint clean artwork with no thin wireframe / triangle-mesh lines, even where the "
             "sheet around them shows some.\n\n"
             + FLAT_COLOUR_RULES
         )
+
+    @staticmethod
+    def mask_areas(mask: np.ndarray, min_fraction: float = 0.0002) -> List[Tuple[int, int, int, int]]:
+        """
+        Separate areas of a selection mask (uint8/bool, h x w) as (x0, y0, x1, y1) boxes in reading order (top to
+        bottom in bands, then left to right) - the order they are numbered in on the guide and in the Paint Editor.
+        Specks smaller than `min_fraction` of the image are ignored.
+        """
+        import cv2
+
+        m = np.asarray(mask)
+        h, w = m.shape[:2]
+        k = max(1, max(w, h) // 1024)
+        small = (m[::k, ::k] > 0).astype(np.uint8)
+        n, _labels, stats, _c = cv2.connectedComponentsWithStats(small, connectivity=8)
+        boxes = []
+        for i in range(1, n):
+            x, y, bw, bh, area = stats[i]
+            if area * k * k >= min_fraction * w * h:
+                boxes.append((int(x * k), int(y * k), int(min(w, (x + bw) * k)), int(min(h, (y + bh) * k))))
+        band = max(1, h // 10)
+        boxes.sort(key=lambda b: ((b[1] + b[3]) // 2 // band, b[0]))
+        return boxes
+
+    @classmethod
+    def mask_area_guide(cls, image: Image.Image, mask: np.ndarray) -> Tuple[Image.Image, int]:
+        """(the image with each area of `mask` outlined and numbered in magenta, number of areas)."""
+        from PIL import ImageChops
+
+        from src.core.template_notes import _font
+
+        rgb = image.convert("RGB").copy()
+        w, h = rgb.size
+        m = Image.fromarray(((np.asarray(mask) > 0) * 255).astype(np.uint8), "L")
+        if m.size != (w, h):
+            m = m.resize((w, h), Image.Resampling.NEAREST)
+        e = max(3, int(round(min(w, h) / 400))) * 2 + 1
+        magenta = (255, 0, 200)
+        rgb.paste(magenta, (0, 0), ImageChops.subtract(m.filter(ImageFilter.MaxFilter(e)), m))
+        boxes = cls.mask_areas(np.asarray(m))
+        d = ImageDraw.Draw(rgb)
+        px = max(24, int(min(w, h) / 28))
+        f = _font(px)
+        for i, (x0, y0, _x1, _y1) in enumerate(boxes):
+            label = str(i + 1)
+            l, t, r, b = d.textbbox((x0, y0), label, font=f)
+            pad = px // 4
+            d.ellipse([l - pad, t - pad, max(r, l + (b - t)) + pad, b + pad], fill=magenta, outline=(0, 0, 0),
+                      width=max(2, e // 3))
+            d.text((x0, y0), label, font=f, fill=(255, 255, 255), stroke_width=2, stroke_fill=(0, 0, 0))
+        return rgb, len(boxes)
 
     @staticmethod
     def area_edit_box(mask: Image.Image, size: Tuple[int, int], max_side: int = 2048,
@@ -1076,10 +1163,15 @@ class AIEngine:
         previous_interaction_id: Optional[str] = None,
         model_name: Optional[str] = None,
         guide_text: Optional[str] = None,
+        references: Optional[List[Tuple[Image.Image, str]]] = None,
+        livery_context: bool = True,
     ) -> Image.Image:
         """
         Repaints only the marked areas of the livery (Nano Banana 3 mask edit) and returns the full sheet.
         guide_text: sends area_guide whatever area_count is, described with this text instead of the default.
+        references: (image, label) pairs the user attached for this edit (a logo, a font sample, a photo).
+        livery_context: also send the whole sheet scaled down (edit crop framed in cyan), so the model can match the
+        livery's fonts, colours and style - the crop on its own only shows the area round the selection.
         area_mask: white = may change, same size as the livery. area_guide: the livery with the areas outlined and
         numbered, so the notes can say "1: ..., 2: ...". The answer is pasted back through the mask, so nothing
         outside the areas changes at all. self.last_area_scale is the resolution the areas were edited at (1.0 =
@@ -1119,11 +1211,40 @@ class AIEngine:
             return blk
 
         contents: list = [tagged(base_crop, "base_image"), tagged(mask_crop, "mask")]
-        lines = ["Change only the white areas of the mask. Everything outside them stays exactly as it is."]
+        lines = ["Change only the white areas of the mask. Everything outside them stays exactly as it is.",
+                 "Image 1 is the part of the livery being edited, Image 2 its mask."]
+        n_img = 2
         if area_guide is not None and (area_count > 1 or guide_text):
             contents.append(tagged(crop(area_guide.convert("RGB"), Image.Resampling.LANCZOS)))
-            lines.append(guide_text or "The extra image is the same picture with the edit areas outlined and "
+            n_img += 1
+            lines.append(guide_text or f"Image {n_img} is the same picture with the edit areas outlined and "
                          "numbered in magenta - the outlines and numbers are guides only, never paint them.")
+        # The crop alone hides the rest of the livery, so "in the same font as the driver name" had nothing to
+        # match. A scaled-down view of the whole sheet gives the model the livery's fonts, colours and style.
+        if livery_context and box != (0, 0, W, H):
+            contents.append(self._image_block(self.area_context_overview(rgb, box), self.CONTEXT_MAX))
+            n_img += 1
+            lines.append(
+                f"LIVERY CONTEXT: Image {n_img} is the WHOLE livery as it looks now, scaled down; the cyan frame "
+                "shows where Image 1 sits on it. Keep the edit consistent with the rest of the livery - the same "
+                "fonts and lettering style, colours, outline widths and logo treatment. When the changes refer to "
+                "something on the livery (\"in the same font as the driver name\", \"the blue of the stripes\"), "
+                "find it in this image and match it exactly. The cyan frame is a guide only - never paint it.")
+        refs = [(r, (label or "").strip()) for r, label in (references or []) if r is not None]
+        if refs:
+            first = n_img + 1
+            for r, _label in refs:
+                contents.append(self._image_block(r, self.REFERENCE_MAX))
+                n_img += 1
+            lines.append(
+                f"REFERENCE IMAGES: Image{'s' if len(refs) > 1 else ''} "
+                f"{first}{'-' + str(n_img) if len(refs) > 1 else ''} "
+                f"{'are references' if len(refs) > 1 else 'is a reference'} the user attached for this edit - "
+                + ", ".join(f"reference {i + 1} = Image {first + i}" + (f" ({lb})" if lb else "")
+                            for i, (_r, lb) in enumerate(refs))
+                + ". Use them for whatever the changes ask (a logo to reproduce, a font, a colour, a pattern, a "
+                "style). Paint them into the white areas as flat livery artwork: no photo lighting, reflections or "
+                "background from the reference.")
         lines += ["", "CHANGES:", notes.strip() if notes and notes.strip() else "Improve these areas."]
         contents.append("\n".join(lines))
 

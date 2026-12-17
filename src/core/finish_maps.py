@@ -86,8 +86,52 @@ def chrome_spec_rgb(rgb: np.ndarray) -> np.ndarray:
 
 def chrome_body_rgb(rgb: np.ndarray) -> np.ndarray:
     """BODY colour under chrome. It barely shows (black fresnel washes it out) and does not brighten the chrome;
-    kept light and in the same colour so edges / low-detail mips don't go grey."""
+    kept light and in the same colour inside the area. The rim takes the neighbouring paint colour instead
+    (bleed_edge_colours), or the filtered edge shows as a light line next to dark paint."""
     return np.clip(rgb * 0.85, 0, 255)
+
+
+CHROME_EDGE_BLEED = 8   # px at a 4096 sheet: chrome rim whose BODY colour copies the paint next to it
+
+
+def bleed_edge_colours(body_rgb: np.ndarray, chrome: np.ndarray, band: int) -> None:
+    """
+    In place: chrome pixels within `band` px of a non-chrome pixel take that nearest pixel's colour.
+    Why: the game filters FRESNEL across texels and mip levels, so the chrome edge is drawn partly as normal paint.
+    With the light chrome BODY colour under it, that rim showed as a thin white line next to dark paint
+    (mcr2000, 2026-12-13). With the neighbour's colour there, the half-paint rim matches the paint beside it.
+    """
+    if band <= 0 or not chrome.any() or chrome.all():
+        return
+    try:
+        import cv2  # type: ignore
+    except Exception:  # pragma: no cover - cv2 is in requirements
+        cv2 = None
+    if cv2 is not None:
+        # distance / index of the nearest non-chrome pixel (zero pixels are labelled 1..N in raster order)
+        dist, lab = cv2.distanceTransformWithLabels(chrome.astype(np.uint8), cv2.DIST_L2, 5,
+                                                    labelType=cv2.DIST_LABEL_PIXEL)
+        rim = chrome & (dist <= band)
+        if not rim.any():
+            return
+        outside = np.flatnonzero(~chrome.ravel())
+        src = outside[lab[rim] - 1]
+        flat = body_rgb.reshape(-1, body_rgb.shape[-1])
+        flat[np.flatnonzero(rim.ravel())] = flat[src]
+        return
+    known = ~chrome
+    for _ in range(band):   # grow the outside colours inwards one pixel per step (4-neighbour average)
+        acc = np.zeros_like(body_rgb, dtype=np.float32)
+        cnt = np.zeros(chrome.shape, np.float32)
+        for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            k = np.roll(known, (dy, dx), (0, 1))
+            acc += np.roll(body_rgb, (dy, dx), (0, 1)) * k[..., None]
+            cnt += k
+        new = ~known & (cnt > 0)
+        if not new.any():
+            break
+        body_rgb[new] = acc[new] / cnt[new][:, None]
+        known = known | new
 
 
 def build_finish_textures(texture: Image.Image, labels: Optional[np.ndarray], paint_alpha: int = 255,
@@ -132,6 +176,7 @@ def build_finish_textures(texture: Image.Image, labels: Optional[np.ndarray], pa
     body_rgb = rgb.copy()
     if chrome.any():
         body_rgb[chrome] = chrome_body_rgb(rgb[chrome])
+        bleed_edge_colours(body_rgb, chrome, max(2, round(CHROME_EDGE_BLEED * max(W, H) / 4096)))
     body = Image.fromarray(np.dstack([body_rgb.astype(np.uint8), alpha]), "RGBA")
 
     total = float(lab.size)

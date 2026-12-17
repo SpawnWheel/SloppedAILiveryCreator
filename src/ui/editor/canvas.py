@@ -183,6 +183,7 @@ class EditorCanvas(QWidget):
         self._pen_drag: Optional[dict] = None
         self._pen_hover: Optional[tuple] = None
         self._lasso_points: List[QPointF] = []
+        self.area_badges: List[QPointF] = []     # numbered markers on the selection's areas (AI Edit panel)
         self._sel_drag_op = "replace"
         self._panel_drag: Optional[dict] = None
         self._hover_panel = -1
@@ -415,6 +416,20 @@ class EditorCanvas(QWidget):
             p.drawPath(path)
 
         p.resetTransform()
+
+        if self.area_badges and sel.active:      # "1", "2", ... on each selected area (AI Edit)
+            f = QFont("Arial")
+            f.setBold(True)
+            f.setPixelSize(15)
+            p.setFont(f)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            for i, pt in enumerate(self.area_badges):
+                c = self.to_widget(pt) + QPointF(13, 13)
+                p.setPen(QPen(QColor(0, 0, 0), 1.5))
+                p.setBrush(QColor(255, 0, 200))
+                p.drawEllipse(c, 12, 12)
+                p.setPen(QColor(255, 255, 255))
+                p.drawText(QRectF(c.x() - 12, c.y() - 12, 24, 24), Qt.AlignmentFlag.AlignCenter, str(i + 1))
 
         # document border
         p.setPen(QPen(QColor(12, 12, 14), 1))

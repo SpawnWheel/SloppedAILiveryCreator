@@ -127,11 +127,15 @@ class LiveryInstaller:
                 processed = texture_image.convert("RGBA")
             else:
                 processed = ImageProcessor.apply_finish(texture_image, finish_type)
+            master = processed   # in the sheet's own shape (a 2:3 template stays 2:3), before squaring
             processed = ImageProcessor.resize_texture(processed, TEXTURE_SPECS["BODY"]["size"])
             out["BODY"] = DDSConverter.convert_image_to_dds(
                 image=processed, output_dir=skin_dir, base_filename="body",
                 format_type="BC3_UNORM", generate_mipmaps=True,
             )
+            # DXT5 keeps 4 colours per 4x4 block: keep the exact picture so reopening it isn't blocky
+            from src.core.livery_masters import save_master
+            save_master(out["BODY"], master)
 
         if "PREVIEW" not in skip:
             # the body texture's alpha is the gloss mask, not transparency -> auto previews are opaque
@@ -312,7 +316,13 @@ class LiveryInstaller:
         if not texture_file.exists():
             raise FileNotFoundError(f"Livery texture file '{texture_file}' does not exist.")
 
-        texture_image = DDSConverter.load_dds_image(texture_file)
+        # the lossless copy kept at install (livery_masters) - the DDS itself is DXT5 and opens blocky
+        from src.core.livery_masters import load_master
+        texture_image = load_master(texture_file)
+        if texture_image is None:
+            texture_image = DDSConverter.load_dds_image(texture_file)
+        else:
+            print(f"[LiveryInstaller] opened the lossless copy of {texture_file.name} ({texture_image.size})")
 
         preview_image = None
         rel_preview = meta.get("preview_path", "").replace("\\", "/").lstrip("/")

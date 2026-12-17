@@ -8,6 +8,8 @@ Livery Paint Editor - a Photoshop / GIMP-style workspace for hand-finishing live
   * Marquee + lasso selections, grow / shrink / feather / invert, copy / paste-in-place, layer via copy
   * Layers: paint layers, placed PNG decals, live text; soft brushes, gradients, template-aware bucket fill
   * Undo, zoom / pan, layered projects (.ams2paint), PNG export
+  * AI Edit: select areas with any selection tool, describe the change, and Nano Banana 3 repaints just those
+    areas (mask edit) - the result arrives as a new layer on top (the main window runs the request)
 
 PaintEditorWidget is the workspace (embedded in the main window's "Paint Editor" tab);
 LiveryPaintEditor wraps it in a dialog (used for wheel textures).
@@ -16,6 +18,7 @@ LiveryPaintEditor wraps it in a dialog (used for wheel textures).
 from __future__ import annotations
 
 import base64
+import time
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -80,6 +83,7 @@ from src.ui.editor.layers import (
     clone_layer,
     is_sticker,
     load_project,
+    composite,
     new_image,
     save_project,
     snapshot_layer,
@@ -155,7 +159,89 @@ TOOL_HINTS = {
 PRESET_COLORS = ["#FFFFFF", "#000000", "#1A1A1A", "#7F7F7F", "#C0C0C0", "#E10600", "#FF6A00", "#FFD200",
                  "#00A651", "#00B5E2", "#0047AB", "#6A0DAD", "#FF2D87", "#D4AF37"]
 
-WORKSPACE_VERSION = 4  # 4: Guides dock added
+WORKSPACE_VERSION = 5  # 4: Guides dock added, 5: AI Edit dock
+
+
+_REF_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga", ".tif", ".tiff", ".dds", ".gif")
+
+
+class _AiRefList(QListWidget):
+    """Thumbnail strip of the AI Edit reference images: images / image files can be dropped on it, Delete or a
+    double-click removes one."""
+
+    imagesDropped = Signal(list)    # QImages / file paths
+    removeRequested = Signal(int)   # row
+
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListWidget.ViewMode.IconMode)
+        self.setIconSize(QSize(56, 56))
+        self.setGridSize(QSize(70, 80))
+        self.setFlow(QListWidget.Flow.LeftToRight)
+        self.setWrapping(False)
+        self.setMovement(QListWidget.Movement.Static)
+        self.setFixedHeight(96)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.setAcceptDrops(True)
+        self.itemDoubleClicked.connect(lambda it: self.removeRequested.emit(self.row(it)))
+
+    @staticmethod
+    def images_from_mime(md) -> list:
+        out = []
+        if md.hasUrls():
+            out = [u.toLocalFile() for u in md.urls()
+                   if u.isLocalFile() and u.toLocalFile().lower().endswith(_REF_IMAGE_EXTS)]
+        if not out and md.hasImage():
+            img = md.imageData()
+            if isinstance(img, QPixmap):
+                img = img.toImage()
+            if isinstance(img, QImage) and not img.isNull():
+                out = [img]
+        return out
+
+    def dragEnterEvent(self, e):
+        if self.images_from_mime(e.mimeData()):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        if self.images_from_mime(e.mimeData()):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dropEvent(self, e):
+        items = self.images_from_mime(e.mimeData())
+        if items:
+            e.acceptProposedAction()
+            self.imagesDropped.emit(items)
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.currentRow() >= 0:
+            self.removeRequested.emit(self.currentRow())
+            return
+        super().keyPressEvent(e)
+
+
+class _AiNotesEdit(QPlainTextEdit):
+    """The AI Edit notes box: pasting or dropping an image attaches it as a reference instead of inserting text."""
+
+    imagesPasted = Signal(list)
+
+    @staticmethod
+    def _is_text(source) -> bool:
+        return source.hasText() and bool(source.text().strip()) and not source.hasUrls()
+
+    def canInsertFromMimeData(self, source) -> bool:
+        return bool(_AiRefList.images_from_mime(source)) or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source) -> None:
+        items = [] if self._is_text(source) else _AiRefList.images_from_mime(source)
+        if items:
+            self.imagesPasted.emit(items)
+            return
+        super().insertFromMimeData(source)
 
 
 def _hsep() -> QFrame:
@@ -174,6 +260,8 @@ class PaintEditorWidget(QMainWindow):
     useCurrentVersionRequested = Signal()
     statusMessage = Signal(str)
     finishesChanged = Signal()          # a layer's in-game finish changed (chrome / sticker / ...)
+    # (flattened PIL image, selection mask uint8 h x w, notes, [(reference PIL image, label), ...])
+    aiEditRequested = Signal(object, object, str, object)
 
     def __init__(self, parent: Optional[QWidget] = None, embedded: bool = True):
         super().__init__(parent)
@@ -609,6 +697,12 @@ class PaintEditorWidget(QMainWindow):
             b = QPushButton("Cancel")
             b.clicked.connect(self.cancelRequested.emit)
             bar.addWidget(b)
+        self.btn_ai_bar = QPushButton("✨ AI Edit")
+        self.btn_ai_bar.setToolTip("Edit the selected areas with AI (Ctrl+Shift+A): select with Lasso / Marquee / "
+                                   "Panel Select, describe the change, and the result comes back as a new layer")
+        self.btn_ai_bar.clicked.connect(self._show_ai_panel)
+        self.act_ai_bar = bar.addWidget(self.btn_ai_bar)   # a toolbar widget is shown / hidden via its action
+        self.act_ai_bar.setVisible(False)
         self.btn_apply = QPushButton("Apply as New Version" if self.embedded else "Apply")
         self.btn_apply.setProperty("apply", True)
         self.btn_apply.setToolTip("Flatten all visible layers (the template guide is NOT included) and add the "
@@ -642,6 +736,8 @@ class PaintEditorWidget(QMainWindow):
         self.guide_panel = livery_tools.GuidePanel()
         self.guide_panel.actionRequested.connect(self._guide_action)
         self.dock_guides = self._dock("Guides", "dock_guides", self.guide_panel)
+        self.dock_ai = self._dock("✨ AI Edit", "dock_ai", self._build_ai_panel(), scroll=True)
+        self.dock_ai.visibilityChanged.connect(lambda _v: self._ai_refresh())
 
         right = Qt.DockWidgetArea.RightDockWidgetArea
         # Columns now; the tabbing happens on first show (_arrange_docks): Qt 6 leaves orphan tab bars over the
@@ -652,9 +748,11 @@ class PaintEditorWidget(QMainWindow):
         self.addDockWidget(right, self.dock_guide)
         self.addDockWidget(right, self.dock_props)
         self.addDockWidget(right, self.dock_guides)
+        self.addDockWidget(right, self.dock_ai)
         self.dock_guide.hide()
         self.dock_props.hide()
         self.dock_guides.hide()
+        self.dock_ai.hide()
         for d in self._all_docks():
             d.setMinimumWidth(300)
             d.dockLocationChanged.connect(self._schedule_tabbar_sweep)
@@ -664,14 +762,15 @@ class PaintEditorWidget(QMainWindow):
 
     def _all_docks(self) -> List[QDockWidget]:
         return [self.dock_color, self.dock_guide, self.dock_panels, self.dock_props, self.dock_guides,
-                self.dock_layers]
+                self.dock_ai, self.dock_layers]
 
     def _arrange_docks(self) -> None:
-        """Default workspace: Colour|Template tabs, Panels|Properties|Guides tabs, Layers."""
+        """Default workspace: Colour|Template tabs, Panels|AI Edit|Properties|Guides tabs, Layers."""
         for d in self._all_docks():
             d.setFloating(False)
         self.tabifyDockWidget(self.dock_color, self.dock_guide)
-        self.tabifyDockWidget(self.dock_panels, self.dock_props)
+        self.tabifyDockWidget(self.dock_panels, self.dock_ai)
+        self.tabifyDockWidget(self.dock_ai, self.dock_props)
         self.tabifyDockWidget(self.dock_props, self.dock_guides)
         for d in self._all_docks():
             d.show()
@@ -1259,6 +1358,8 @@ class PaintEditorWidget(QMainWindow):
         m_sel.addAction(A("feather", "Feather…", lambda: self._modify_selection("feather"), "Shift+F6"))
         m_sel.addSeparator()
         m_sel.addAction(A("sel_from_layer", "Select Layer's Pixels", self._select_layer_pixels))
+        m_sel.addSeparator()
+        m_sel.addAction(A("ai_edit", "✨ Edit Selection with AI…", self._show_ai_panel, "Ctrl+Shift+A"))
 
         m_layer = QMenu("&Layer", self)
         m_layer.addAction(A("new_layer", "New Paint Layer", self._new_paint_layer, "Ctrl+Shift+N", icon_name="plus"))
@@ -1678,6 +1779,7 @@ class PaintEditorWidget(QMainWindow):
         else:
             self.lbl_sel.setText("")
         self._refresh_properties()
+        self._ai_refresh()
 
     def _select_all(self) -> None:
         self.doc.set_selection(np.full((self.doc.height, self.doc.width), 255, np.uint8), "All")
@@ -2849,6 +2951,262 @@ class PaintEditorWidget(QMainWindow):
             return fn() if fn else None
         except Exception:
             return None
+
+    # ================================================================== AI Edit (Nano Banana 3 mask edits)
+    def _build_ai_panel(self) -> QWidget:
+        self.ai_available = False          # set by the host window (set_ai_edit_available)
+        self._ai_job: Optional[dict] = None
+        self._ai_since = 0.0
+        self._ai_timer = QTimer(self)
+        self._ai_timer.setInterval(1000)
+        self._ai_timer.timeout.connect(self._ai_tick)
+
+        w = QWidget()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(8, 8, 8, 8)
+        v.setSpacing(6)
+        steps = QLabel("Select with Lasso (L), Marquee (M) or Panel Select (Shift adds areas), describe the change, "
+                       "then Edit. Only the selection changes; the result arrives as a new layer on top.")
+        steps.setWordWrap(True)
+        steps.setProperty("dim", True)
+        v.addWidget(steps)
+        self.lbl_ai_sel = QLabel("")
+        self.lbl_ai_sel.setWordWrap(True)
+        self.lbl_ai_sel.setStyleSheet("font-weight: bold;")
+        v.addWidget(self.lbl_ai_sel)
+        self.txt_ai = _AiNotesEdit()
+        self.txt_ai.imagesPasted.connect(self._ai_add_refs)
+        self.txt_ai.setPlaceholderText("e.g. \"add 'BORN RACING' in the same font as the driver name\", "
+                                       "\"put the logo from reference 1 here\" or "
+                                       "\"1: make the 22 smaller, 2: continue the tartan here\"")
+        self.txt_ai.setMinimumHeight(60)
+        self.txt_ai.setMaximumHeight(96)
+        v.addWidget(self.txt_ai)
+
+        # reference images for this edit (a logo, a font sample, a photo) - call them "reference 1, 2..."
+        self._ai_refs: List[tuple] = []
+        self.lbl_ai_refs = QLabel("")
+        self.lbl_ai_refs.setWordWrap(True)
+        self.lbl_ai_refs.setProperty("dim", True)
+        v.addWidget(self.lbl_ai_refs)
+        self.lst_ai_refs = _AiRefList()
+        self.lst_ai_refs.imagesDropped.connect(self._ai_add_refs)
+        self.lst_ai_refs.removeRequested.connect(self._ai_remove_ref)
+        v.addWidget(self.lst_ai_refs)
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        b_add = QPushButton("＋ Add images…")
+        b_add.setToolTip("Attach reference images for this edit (logo, font sample, photo...).\n"
+                         "You can also drag images here or paste one into the notes box (Ctrl+V).")
+        b_add.clicked.connect(self._ai_browse_refs)
+        b_paste = QPushButton("Paste")
+        b_paste.setToolTip("Attach the image on the clipboard")
+        b_paste.clicked.connect(self._ai_paste_ref)
+        self.btn_ai_refs_clear = QPushButton("Clear")
+        self.btn_ai_refs_clear.setToolTip("Remove all reference images")
+        self.btn_ai_refs_clear.clicked.connect(lambda: self._ai_set_refs([]))
+        for b in (b_add, b_paste, self.btn_ai_refs_clear):
+            row.addWidget(b)
+        v.addLayout(row)
+        self._ai_set_refs([])
+        self.btn_ai_run = QPushButton("✨ Edit selection with AI")
+        self.btn_ai_run.setProperty("apply", True)
+        self.btn_ai_run.clicked.connect(self._ai_run)
+        v.addWidget(self.btn_ai_run)
+        self.lbl_ai_status = QLabel("")
+        self.lbl_ai_status.setWordWrap(True)
+        v.addWidget(self.lbl_ai_status)
+        tips = QLabel("Tips: select a little past the edges of what you want changed. The AI sees the whole livery "
+                      "as it looks now (visible layers, not the template guide), so you can ask it to match a font "
+                      "or colour used elsewhere on it. Areas far apart are edited at lower resolution - do them one "
+                      "at a time for full detail. Uses the AI Generation tab's settings.")
+        tips.setWordWrap(True)
+        tips.setProperty("dim", True)
+        v.addWidget(tips)
+        v.addStretch(1)
+        return w
+
+    def set_ai_edit_available(self, on: bool) -> None:
+        """The host window handles aiEditRequested (the wheel-rim dialog doesn't)."""
+        self.ai_available = bool(on)
+        self.act_ai_bar.setVisible(self.ai_available)
+        self._ai_refresh()
+
+    def _show_ai_panel(self) -> None:
+        self.dock_ai.show()
+        self.dock_ai.raise_()
+        self.txt_ai.setFocus()
+        if not self.doc.selection.active:
+            self._flash("AI Edit: select the area to change first (Lasso L, Marquee M or Panel Select).")
+        self._ai_refresh()
+
+    def _ai_refresh(self) -> None:
+        if not hasattr(self, "btn_ai_run"):
+            return
+        from src.core.ai_engine import AIEngine
+
+        sel = self.doc.selection
+        boxes = AIEngine.mask_areas(sel.mask) if sel.active else []
+        n = len(boxes)
+        if not sel.active:
+            self.lbl_ai_sel.setText("Nothing selected yet.")
+        else:
+            r = sel.bbox()
+            size = f" ({r.width()}×{r.height()} px)" if r is not None else ""
+            more = " - numbered on the canvas, so you can say \"1: ..., 2: ...\"" if n > 1 else ""
+            self.lbl_ai_sel.setText(f"{n} area{'s' if n != 1 else ''} selected{size}{more}")
+        busy = self._ai_job is not None
+        self.btn_ai_run.setEnabled(self.ai_available and sel.active and not busy)
+        self.btn_ai_run.setText("Working..." if busy else "✨ Edit selection with AI")
+        if not self.ai_available:
+            self.btn_ai_run.setToolTip("AI edits are available in the Paint Editor tab of the main window.")
+        show = n > 1 and self.dock_ai.isVisible()
+        badges = [QPointF(b[0], b[1]) for b in boxes] if show else []
+        if badges != self.canvas.area_badges:
+            self.canvas.area_badges = badges
+            self.canvas.update()
+
+    def _ai_run(self) -> None:
+        if self._ai_job is not None or not self.ai_available:
+            return
+        sel = self.doc.selection
+        if not sel.active:
+            self._flash("AI Edit: select the area to change first (Lasso L, Marquee M or Panel Select).")
+            return
+        notes = self.txt_ai.toPlainText().strip()
+        if not notes:
+            self._flash("AI Edit: describe what the AI should change in the selected area.")
+            self.txt_ai.setFocus()
+            return
+        mask = sel.copy_mask()
+        base = qimage_to_pil(self.doc.flatten())
+        self._ai_job = {"mask": mask, "notes": notes, "reset": self.doc.reset_count,
+                        "size": (self.doc.width, self.doc.height)}
+        self._ai_since = time.monotonic()
+        self._ai_timer.start()
+        self._ai_tick()
+        self._ai_refresh()
+        self.aiEditRequested.emit(base, mask, notes, list(self._ai_refs))
+
+    # ------------------------------------------------------------------ AI Edit reference images
+    AI_MAX_REFS = 6
+
+    def _ai_set_refs(self, refs: list) -> None:
+        self._ai_refs = list(refs)[: self.AI_MAX_REFS]
+        lst = self.lst_ai_refs
+        lst.clear()
+        for i, (img, label) in enumerate(self._ai_refs):
+            thumb = img.convert("RGBA").copy()
+            thumb.thumbnail((64, 64), Image.Resampling.LANCZOS)
+            item = QListWidgetItem(QIcon(QPixmap.fromImage(pil_to_qimage(thumb))),
+                                   f"ref {i + 1}")
+            item.setToolTip(f"Reference {i + 1}: {label}  ({img.width}×{img.height})\n"
+                            "Double-click or press Delete to remove.")
+            lst.addItem(item)
+        n = len(self._ai_refs)
+        lst.setVisible(n > 0)
+        self.btn_ai_refs_clear.setEnabled(n > 0)
+        self.lbl_ai_refs.setText(
+            f"{n} reference image{'s' if n != 1 else ''} attached - mention them as \"reference 1\"" +
+            (", \"reference 2\"..." if n > 1 else "") if n else
+            "Reference images (optional): add, drag in or paste a logo, font sample or photo for the AI to use.")
+
+    def _ai_add_refs(self, items: list) -> None:
+        """items: PIL images, QImages or file paths."""
+        refs = list(self._ai_refs)
+        skipped = []
+        for it in items:
+            if len(refs) >= self.AI_MAX_REFS:
+                skipped.append("limit")
+                break
+            try:
+                if isinstance(it, Image.Image):
+                    img, label = it, "pasted image"
+                elif isinstance(it, QImage):
+                    img, label = qimage_to_pil(it), "pasted image"
+                else:
+                    path = Path(str(it))
+                    img = Image.open(path)
+                    img.load()
+                    label = path.name
+                refs.append((img, label))
+            except Exception as e:
+                skipped.append(f"{Path(str(it)).name if not isinstance(it, (Image.Image, QImage)) else 'image'}: {e}")
+        self._ai_set_refs(refs)
+        if skipped:
+            self._flash("AI Edit: " + ("at most %d reference images" % self.AI_MAX_REFS if skipped[0] == "limit"
+                                       else "couldn't open " + skipped[0]))
+
+    def _ai_remove_ref(self, row: int) -> None:
+        if 0 <= row < len(self._ai_refs):
+            refs = list(self._ai_refs)
+            del refs[row]
+            self._ai_set_refs(refs)
+
+    def _ai_browse_refs(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Reference images for the AI edit", "",
+            "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tga *.tif *.tiff *.dds)")
+        if files:
+            self._ai_add_refs(files)
+
+    def _ai_paste_ref(self) -> None:
+        md = QApplication.clipboard().mimeData()
+        items = _AiRefList.images_from_mime(md) if md is not None else []
+        if not items:
+            self._flash("AI Edit: there's no image on the clipboard.")
+            return
+        self._ai_add_refs(items)
+
+    def _ai_tick(self) -> None:
+        if self._ai_job is None:
+            self._ai_timer.stop()
+            return
+        s = int(time.monotonic() - self._ai_since)
+        self.lbl_ai_status.setText(f"⏳ Working... {s // 60}:{s % 60:02d} (usually 30-90 s). You can keep painting - "
+                                   f"the result lands as a new layer on top.")
+
+    def ai_edit_finished(self, result: Image.Image, note: str = "") -> None:
+        """The AI's answer (the whole sheet, only the selected areas changed) -> a new layer holding just those."""
+        job, self._ai_job = self._ai_job, None
+        self._ai_timer.stop()
+        if job is None:
+            return
+        if job["reset"] != self.doc.reset_count or job["size"] != (self.doc.width, self.doc.height):
+            self.lbl_ai_status.setText("Another livery was loaded while the AI was working, so its result was "
+                                       "dropped.")
+            self._ai_refresh()
+            return
+        w, h = job["size"]
+        rgba = np.asarray(result.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
+                          if result.size != (w, h) else result.convert("RGBA")).copy()
+        from PIL import ImageFilter
+
+        soft = Image.fromarray(np.where(job["mask"] > 0, 255, 0).astype(np.uint8), "L")
+        soft = soft.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.GaussianBlur(1.5))   # same seam as the edit
+        rgba[..., 3] = np.asarray(soft)
+        words = " ".join(job["notes"].split())
+        name = "AI: " + (words[:28] + "…" if len(words) > 28 else words)
+        layer = RasterLayer(name, numpy_rgba_to_qimage(rgba))
+        # it must sit on top to look as the AI made it: in the stickers group if stickers show under the areas
+        stickers = [l for l in self.doc.layers if l.visible and is_sticker(l)]
+        if stickers:
+            under = qimage_to_numpy_rgba(composite(stickers, w, h))[..., 3]
+            if (under[job["mask"] > 0] > 0).any():
+                layer.finish = "Sticker"
+        self.doc.add_layer(layer, len(self.doc.layers), "AI edit")
+        msg = f"AI edit added as layer '{name}'" + (f" - {note}" if note else "") + \
+              ". Hide it to compare, erase what you don't want, or Ctrl+Z."
+        self.lbl_ai_status.setText("✅ " + msg)
+        self._flash(msg)
+        self._ai_refresh()
+
+    def ai_edit_failed(self, message: str) -> None:
+        self._ai_job = None
+        self._ai_timer.stop()
+        self.lbl_ai_status.setText(f"❌ AI edit failed: {message}")
+        self._flash(f"AI edit failed: {message}")
+        self._ai_refresh()
 
     # ================================================================== workspace
     def _first_show_layout(self) -> None:

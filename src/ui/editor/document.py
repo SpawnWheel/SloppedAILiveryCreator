@@ -55,6 +55,8 @@ class EditorDocument(QObject):
         self.guide_opacity = 0.45
         self.guide_blend = "Multiply"
 
+        self.reset_count = 0         # +1 each time another livery is loaded (reset) - async results check it
+
         # selection + panels
         self.selection = Selection(width, height)
         self.panels: Optional[PanelMap] = None
@@ -100,6 +102,7 @@ class EditorDocument(QObject):
 
     def reset(self, width: int, height: int, layers: List[Layer], active: int = -1) -> None:
         """Starts over with a new texture (used when the Paint tab loads another version)."""
+        self.reset_count += 1
         size_changed = (width, height) != (self.width, self.height)
         self.width, self.height = width, height
         self.selection.resize(width, height)

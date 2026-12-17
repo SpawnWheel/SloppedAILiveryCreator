@@ -120,6 +120,28 @@ class SettingsDialog(QDialog):
         path_layout.addWidget(btn_browse)
 
         form.addRow("AMS2 Overrides Path:", path_layout)
+
+        # Lossless copies of installed bodies (the game's body.dds is DXT5 and reopens blocky)
+        from src.core.livery_masters import default_masters_dir
+
+        masters_layout = QHBoxLayout()
+        self.masters_edit = QLineEdit(str(config.get("livery_masters_dir", "") or ""))
+        self.masters_edit.setPlaceholderText(f"Default: {default_masters_dir()}")
+        self.masters_edit.setToolTip(
+            "Every install keeps the exact body image here (one PNG per livery, about 20-40 MB) so reopening an "
+            "installed livery\nis sharp instead of showing the game file's DXT5 compression blocks.\n"
+            "Leave empty for the default. Can't be inside the AMS2 folder.")
+        self.masters_edit.setStyleSheet(
+            "background-color: #14161a; border: 1px solid #3c404b; padding: 6px; border-radius: 4px;"
+        )
+        masters_layout.addWidget(self.masters_edit, 1)
+        btn_masters = QPushButton("Browse...")
+        btn_masters.setStyleSheet(
+            "background-color: #2b303c; border: 1px solid #3c404b; padding: 6px 12px; border-radius: 4px;"
+        )
+        btn_masters.clicked.connect(self._browse_masters)
+        masters_layout.addWidget(btn_masters)
+        form.addRow("Lossless copies folder:", masters_layout)
         layout.addLayout(form)
 
         # Action Buttons
@@ -149,10 +171,39 @@ class SettingsDialog(QDialog):
         if folder:
             self.path_edit.setText(folder)
 
+    def _browse_masters(self):
+        from src.core.livery_masters import masters_dir
+
+        folder = QFileDialog.getExistingDirectory(
+            self, "Folder for lossless copies of installed liveries", self.masters_edit.text() or str(masters_dir()))
+        if folder:
+            self.masters_edit.setText(folder)
+
     def _save(self):
+        from src.core import livery_masters
+
+        new_overrides = Path(self.path_edit.text().strip())
+        masters = self.masters_edit.text().strip()
+        old_overrides = config.ams2_overrides_path
+        config.ams2_overrides_path = new_overrides   # inside_game() checks against the path being saved
+        if masters and livery_masters.inside_game(masters):
+            config.ams2_overrides_path = old_overrides
+            QMessageBox.warning(
+                self, "Lossless copies folder",
+                "That folder is inside the AMS2 install. Pick a folder outside the game, or leave the box empty "
+                f"for the default:\n{livery_masters.default_masters_dir()}")
+            return
+        old_dir = livery_masters.masters_dir()
         config.api_key = self.key_edit.text().strip()
         config.set("ai_model", self.model_combo.currentText())
-        config.ams2_overrides_path = Path(self.path_edit.text().strip())
+        config.set("livery_masters_dir", masters)
+        new_dir = livery_masters.masters_dir()
+        try:
+            livery_masters.move_masters(old_dir, new_dir)
+        except Exception as e:
+            QMessageBox.warning(self, "Lossless copies folder",
+                                f"Couldn't move the existing copies from\n{old_dir}\nto\n{new_dir}:\n{e}\n\n"
+                                "Move them by hand, or liveries installed before will reopen from the DDS.")
         self.accept()
 
 
@@ -382,7 +433,8 @@ def clean_out_of_bounds(engine: AIEngine, img: Image.Image, wireframe: Optional[
             # The blanked copy differs from img only inside the zone (inside `editable`), so everything outside
             # `editable` stays exactly as in img.
             return engine.refine_areas(blank_zone(work, zone), editable, text,
-                                       area_guide=out_of_bounds_guide(work, zone), guide_text=OUT_OF_BOUNDS_GUIDE)
+                                       area_guide=out_of_bounds_guide(work, zone), guide_text=OUT_OF_BOUNDS_GUIDE,
+                                       livery_context=False)
 
         with ThreadPoolExecutor(max_workers=min(4, len(regions))) as pool:
             futures = [pool.submit(edit, r) for r in regions]
@@ -537,8 +589,10 @@ class AreaEditWorker(QThread):
 
     def __init__(self, ai_engine: AIEngine, current_livery: Image.Image, mask: Image.Image,
                  guide: Optional[Image.Image], area_count: int, notes: str,
-                 previous_interaction_id: Optional[str] = None):
+                 previous_interaction_id: Optional[str] = None,
+                 references: Optional[List[Tuple[Image.Image, str]]] = None):
         super().__init__()
+        self.references = list(references or [])
         self.ai_engine = ai_engine
         self.current_livery = current_livery
         self.mask = mask
@@ -552,7 +606,7 @@ class AreaEditWorker(QThread):
         try:
             img = self.ai_engine.refine_areas(
                 self.current_livery, self.mask, self.notes, area_guide=self.guide, area_count=self.area_count,
-                previous_interaction_id=self.previous_interaction_id)
+                previous_interaction_id=self.previous_interaction_id, references=self.references)
             self.interaction_id = self.ai_engine.last_interaction_id
             scale = getattr(self.ai_engine, "last_area_scale", 1.0)
             n = self.area_count
@@ -918,6 +972,8 @@ class MainWindow(QMainWindow):
         self.paint_editor.openLiveryRequested.connect(self._open_load_livery_dialog)
         self.paint_editor.useCurrentVersionRequested.connect(lambda: self._sync_editor(force=True))
         self.paint_editor.guide_provider = lambda: self.wireframe_panel.get_wireframe()
+        self.paint_editor.aiEditRequested.connect(self._on_editor_ai_edit)
+        self.paint_editor.set_ai_edit_available(True)
         self.tabs.addTab(self.paint_editor, "2 · Paint Editor")
         self._editor_menu_actions = [self.menuBar().insertMenu(self._help_menu.menuAction(), m)
                                      for m in self.paint_editor.menus()]
@@ -1570,7 +1626,7 @@ class MainWindow(QMainWindow):
             self._set_busy(True, f"Refining {n} area{'s' if n > 1 else ''} with {active_model}...")
             self._area_worker = AreaEditWorker(
                 self.ai_engine, curr_livery, canvas.get_area_mask(), canvas.get_area_guide(), n, notes,
-                previous_interaction_id=rev.interaction_id if rev is not None else None)
+                previous_interaction_id=rev.interaction_id if rev is not None else None, references=references)
             self._area_worker.finished.connect(
                 lambda img, rep, n=notes, w=self._area_worker: self._on_refinement_finished(img, n, rep,
                                                                                            w.interaction_id))
@@ -2257,6 +2313,32 @@ class MainWindow(QMainWindow):
             for w in running:
                 w.wait(3000)
         super().closeEvent(event)
+
+    def _on_editor_ai_edit(self, base: Image.Image, mask, notes: str, references=None) -> None:
+        """Paint Editor AI Edit: a Nano Banana 3 mask edit of the selected areas; the editor adds it as a layer.
+        references: (image, label) pairs attached in the AI Edit panel."""
+        from src.core.ai_engine import AIEngine as _Engine
+
+        if not self.ai_engine.is_configured():
+            self.paint_editor.ai_edit_failed("no Gemini API key - add it in Settings.")
+            return
+        guide, n = _Engine.mask_area_guide(base, mask)
+        mask_img = Image.fromarray(np.where(np.asarray(mask) > 0, 255, 0).astype(np.uint8), "L")
+        active_model = config.get("ai_model", DEFAULT_AI_MODEL)
+        self.status_bar.show_busy(f"Paint Editor: AI editing {n} area{'s' if n != 1 else ''} with {active_model}...")
+        self._editor_ai_worker = AreaEditWorker(self.ai_engine, base, mask_img, guide, max(1, n), notes,
+                                                references=references)
+        self._editor_ai_worker.finished.connect(self._on_editor_ai_done)
+        self._editor_ai_worker.error.connect(self._on_editor_ai_error)
+        self._editor_ai_worker.start()
+
+    def _on_editor_ai_done(self, img: Image.Image, note: str) -> None:
+        self.status_bar.show_info("Paint Editor: AI edit added as a new layer")
+        self.paint_editor.ai_edit_finished(img, note)
+
+    def _on_editor_ai_error(self, message: str) -> None:
+        self.status_bar.show_error(f"Paint Editor AI edit failed: {message}")
+        self.paint_editor.ai_edit_failed(message)
 
     def _set_busy(self, is_busy: bool, message: str = ""):
         self.preview_panel.set_busy(is_busy, message)

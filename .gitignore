@@ -89,3 +89,6 @@ tmp/
 # Local-only: tests and Claude scratch output
 tests/
 Claude outputs/
+
+# Saved livery projects (user designs, large binaries)
+*.ams2paint
