@@ -21,6 +21,9 @@ from src.utils.constants import (AVAILABLE_AI_MODELS, DEFAULT_AI_MODEL, DEFAULT_
 # MEDIUM since 10 Dec 2026: HIGH + search took a Nano Banana 3 livery from 42 s to 83 s with no visible gain in a
 # side-by-side test. (The screenshot green-screen keeps its own HIGH - see preview_builder.)
 DEFAULT_THINKING_LEVEL = "MEDIUM"
+# Helmet / suit textures: one request per part (up to 7 per set), so they think as little as the model allows
+# (config: ai_gear_thinking_level). The models offer MINIMAL / MEDIUM / HIGH - there is no LOW.
+DEFAULT_GEAR_THINKING_LEVEL = "MINIMAL"
 # A Nano Banana 3 request normally answers in 30-90 s; no answer in this long = stalled (sent once more).
 DEFAULT_TIMEOUT_SECONDS = 180
 
@@ -650,6 +653,7 @@ class AIEngine:
         background: Optional[str] = None,
         models: Optional[List[str]] = None,
         use_search: Optional[bool] = None,
+        thinking_level: Optional[str] = None,
     ) -> Image.Image:
         """
         Sends one multimodal request, walking through models and output sizes until an image comes back.
@@ -667,6 +671,7 @@ class AIEngine:
         interaction that made the image (None for older models) - pass it back to continue from that result.
         background: "transparent" asks Nano Banana 3 for a PNG with alpha (ignored by older models).
         models: try only these (default: the chosen model, then every fallback). use_search=False: no search tool.
+        thinking_level: this request's thinking level instead of config `ai_thinking_level` ("" = model default).
         """
         from google import genai
         from google.genai import types
@@ -674,7 +679,7 @@ class AIEngine:
         self.last_interaction_id = None
         client = genai.Client(api_key=self._api_key)
         errors: List[str] = []
-        thinking = self.thinking_level()
+        thinking = self.thinking_level() if thinking_level is None else str(thinking_level).strip().upper()
         search = self.search_types() if use_search is not False else []
         chain_id = previous_interaction_id if chained_contents else None
 
@@ -1391,3 +1396,148 @@ class AIEngine:
             color = ImageProcessor.dominant_colors(body_livery, 1)[0]
         tinted = ImageProcessor.tint_texture(rim_template, color, 0.9)
         return tinted.resize((target_resolution, target_resolution), Image.Resampling.LANCZOS)
+
+    # ------------------------------------------------------------------
+    # Driver gear: helmet, visor, race suit, gloves, seatbelts
+    # ------------------------------------------------------------------
+
+    GEAR_PART_NOTES = {
+        "HELMET": "the HELMET SHELL. The large islands are the shell (crown, sides, back, chin); small islands are "
+                  "vents, spoilers, visor hinges and straps.",
+        "VISOR": "the VISOR. Keep its tinted / clear glass look; designs normally go on a sponsor strip across the "
+                 "top edge only.",
+        "SUIT_BODY": "the TORSO of a fireproof race suit (front, back, collar, shoulders).",
+        "SUIT_ARMS": "the SLEEVES / ARMS of a fireproof race suit.",
+        "SUIT_LEGS": "the LEGS of a fireproof race suit.",
+        "GLOVES": "the driver's GLOVES (backs of the hands, palms, fingers, cuffs).",
+        "SEATBELTS": "the SEATBELTS / harness: straps, pads and metal buckles. Keep the buckles and adjusters metal; "
+                     "straps are normally one strong colour with a small brand label.",
+    }
+
+    @staticmethod
+    def build_gear_system_instruction() -> str:
+        return (
+            "You are an expert texture artist for racing-driver gear in the sim Automobilista 2. You repaint the "
+            "flat UV texture sheets of a driver's helmet, visor, race suit, gloves and seatbelts. Image 1 is the "
+            "existing texture of one of those parts: its islands (cut-out shapes) wrap onto the 3D model.\n\n"
+            "RULES:\n"
+            "1. UV LOCK: keep Image 1's layout exactly - every island keeps its size, shape and position; no added "
+            "border, zoom, crop, rotation or mirroring. Paint inside the islands and leave the background between "
+            "them as it is.\n"
+            "2. KEEP THE MATERIAL: keep the detail baked into the sheet - stitching, seams, padding, fabric creases, "
+            "ambient shading, vents, buckles - so the part still reads as 3D in game. Recolour that detail along "
+            "with the new design instead of painting flat over it.\n"
+            "3. TEXT AND LOGOS: never mirrored, upright on the part they sit on, crisp and the size of real "
+            "embroidered sponsor patches.\n"
+            "4. NO BAKED LIGHTING: no studio highlights, reflections or shadows beyond the sheet's own shading; the "
+            "game lights the model.\n"
+            "5. Output only the flat texture sheet - never a render of a helmet, a person or a scene."
+        )
+
+    def generate_gear(
+        self,
+        template: Image.Image,
+        part: str,
+        body_livery: Optional[Image.Image] = None,
+        prompt: str = "",
+        finished_parts: Optional[List[Tuple[str, Image.Image]]] = None,
+        references: Optional[List[Image.Image]] = None,
+        context: str = "",
+        model_name: Optional[str] = None,
+    ) -> Image.Image:
+        """
+        Repaints one driver-gear texture (part = a driver_gear slot key: HELMET, VISOR, SUIT_BODY, ...).
+        body_livery     the car livery to match (optional)
+        finished_parts  [(label, image)] parts of the same set already done, so the whole set matches
+        references      inspiration pictures from the user (e.g. a photo of a real helmet design)
+        context         extra facts, e.g. team and driver name
+        The result has the template's size; its transparent areas stay transparent.
+        """
+        if not self.is_configured():
+            raise ValueError("Gemini API key is not configured. Please enter it in Settings.")
+
+        src = template.convert("RGBA")
+        w, h = src.size
+        side = max(w, h)
+        flat = template_fit.flatten_template(src, background=(0, 0, 0))
+        canvas = Image.new("RGB", (side, side), (0, 0, 0))   # non-square sheets are padded, never stretched
+        canvas.paste(flat, (0, 0))
+        sent = canvas.copy()
+        sent.thumbnail((self.UPLOAD_MAX, self.UPLOAD_MAX), Image.Resampling.LANCZOS)
+
+        contents: list = [sent]
+        n = 1
+        brief = prompt.strip() if prompt and prompt.strip() else (
+            "A clean, professional race-gear design of its own, in the team's colours.")
+        # The brief leads. The livery is only a colour guide: shown as "match it" the model copied its stripes,
+        # numbers and shapes onto the suit (user report, 17 Dec 2026).
+        lines = [
+            f"TASK: Repaint this driver-gear texture sheet. It is {self.GEAR_PART_NOTES.get(part, 'part of the driver gear.')}",
+            "",
+            "--- DESIGN BRIEF (follow this first) ---",
+            brief,
+            "",
+            "- Image 1: the texture to repaint (keep its exact layout and material detail).",
+        ]
+        if w != h:
+            lines.append(f"  The real sheet is only the top {h * 100 // side}% of Image 1 - the black band below it "
+                         "is padding: leave it black.")
+        if body_livery is not None:
+            body = body_livery.convert("RGB")
+            body.thumbnail((768, 768), Image.Resampling.LANCZOS)   # enough to read colours from
+            contents.append(body)
+            n += 1
+            lines.append(f"- Image {n}: the car's livery, for COLOURS ONLY. Take its main and accent colours (and at "
+                         "most its main sponsor's logo). Do NOT copy its stripes, shapes, patterns, race number, "
+                         "panel layout or graphics - real race suits and helmets have their own simpler design that "
+                         "only shares the team colours. Where the brief disagrees, the brief wins.")
+        for label, img in (finished_parts or [])[:2]:
+            im = img.convert("RGB")
+            im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+            contents.append(im)
+            n += 1
+            lines.append(f"- Image {n}: the {label} of this same driver, already finished. Use the same design, "
+                         "colours and logos so the whole set matches (its layout is different - don't copy that).")
+        for img in (references or [])[:3]:
+            im = img.convert("RGB")
+            im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+            contents.append(im)
+            n += 1
+            lines.append(f"- Image {n}: inspiration from the user - copy its design, colours and logos onto this "
+                         "sheet, not its shape or layout.")
+        if context.strip():
+            lines += ["", context.strip()]
+        lines += ["", "Output ONLY the repainted flat texture sheet with an identical layout to Image 1."]
+        contents.append("\n".join(lines))
+
+        alpha = src.getchannel("A")
+
+        def post(img: Image.Image) -> Image.Image:
+            out = img.convert("RGB").resize((side, side), Image.Resampling.LANCZOS)
+            out, _ = template_fit.lock_to_template(out.convert("RGBA"), None, previous=canvas.convert("RGBA"),
+                                                   do_clip=False, do_clean_edges=False)
+            out = out.crop((0, 0, w, h)).convert("RGBA")
+            if alpha.getextrema()[0] < 255:   # keep the template's transparent areas (visors)
+                out.putalpha(alpha)
+            return out
+
+        return self._run_image_request(
+            contents,
+            self.build_gear_system_instruction(),
+            side,
+            model_name,
+            sizes=("2K", "1K", None),
+            label=f"driver gear ({part.lower()})",
+            postprocess=post,
+            thinking_level=str(config.get("ai_gear_thinking_level", DEFAULT_GEAR_THINKING_LEVEL) or ""),
+        )
+
+    @staticmethod
+    def generate_mock_gear(template: Image.Image, body_livery: Optional[Image.Image] = None) -> Image.Image:
+        """Offline fallback (no API key): colours the gear in the livery's main colour, keeping its shading."""
+        from src.core.image_processor import ImageProcessor
+
+        color = (200, 30, 40)
+        if body_livery is not None:
+            color = ImageProcessor.dominant_colors(body_livery, 1)[0]
+        return ImageProcessor.tint_texture(template, color, 0.85, keep_highlights=False)

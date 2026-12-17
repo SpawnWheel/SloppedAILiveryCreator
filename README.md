@@ -125,7 +125,40 @@ A desktop application in Python (PySide6) that automates the creation and instal
      arrow for "up on the car". The app stamps the number / plate / name itself, exactly in the box.
    - Saved per template — see [Template Notes: wrapping liveries around panels](#-template-notes-wrapping-liveries-around-panels).
 
+15. **🪖 Helmet & Suit tab** — the driver's helmet, visor, race suit, gloves and seatbelts for the livery slot:
+   - **Start from a texture for this car**: *📥 Use gear from an installed livery* (any skin pack you have in AMS2, same
+     car listed first) or *📂 Load* a helmet / suit template or skin-pack file (PNG / PSD / DDS) on each card.
+   - **Paint it yourself**: quick recolour (keeps stitching and shading) or **🖌 Paint by hand** in the Paint Editor.
+   - **✨ Design with AI**: follows your description first and takes only the **colours** of your car's livery (not
+     its stripes or shapes; untick *Use my car's colours* to ignore the car). Up to 3 reference pictures. One request
+     per texture, with minimal thinking (config `ai_gear_thinking_level`; the livery keeps `ai_thinking_level`). The
+     torso is designed first and the other parts follow it, so the set matches. Layout, transparency and size kept.
+   - Installed with the livery by the normal **Install** button, or on its own with *Install helmet & suit only*.
+     Opening an installed livery loads its helmet / suit too; unchanged ones are not rewritten.
+
 ---
+
+## 🪖 How helmets & suits work in AMS2
+
+Every car's `_dist.xml` documents two extra blocks, tied to a livery by the same `LIVERY` id:
+
+```xml
+<HELMET_OVERRIDE LIVERY="59" BASEHELMET="DEFAULT">
+    <TEXTURE NAME="BODY" PATH="team\helmet.dds" />           <!-- shell, 2048², DXT1 -->
+    <TEXTURE NAME="BODY_DIFF" PATH="team\helmet.dds" />
+    <TEXTURE NAME="VISOR" PATH="team\helmet_visor.dds" />    <!-- visor, DXT5 -->
+    <TEXTURE NAME="VISOR_DIFF" PATH="team\helmet_visor.dds" />
+</HELMET_OVERRIDE>
+<OUTFIT_OVERRIDE LIVERY="59" BASEOUTFIT="DEFAULT">
+    <TEXTURE NAME="BODY_DIFF" PATH="team\suit_body.dds" />   <!-- torso; also ARMS_ / LEGS_ / GLOVES_ / SEATBELTS_DIFF -->
+</OUTFIT_OVERRIDE>
+```
+
+Most cars' docs call the helmet textures `BODY` / `VISOR`, newer cars and published skin packs use `BODY_DIFF` /
+`VISOR_DIFF`; the studio writes both names (same file). The helmet / suit layout depends on the car class's
+driver model, so always start from a texture made for that car. Textures stay at their own aspect ratio
+(power-of-two, max 2048). See `src/core/driver_gear.py`.
+
 
 ## 🛞 How wheels work in AMS2
 

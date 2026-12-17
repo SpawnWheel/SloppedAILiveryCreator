@@ -28,11 +28,14 @@ class LiveryExporter:
         custom_preview_image: Optional[Image.Image] = None,
         extra_textures: Optional[Dict[str, Image.Image]] = None,
         finish_textures: Optional[Dict[str, Image.Image]] = None,
+        gear_textures: Optional[Dict[str, Image.Image]] = None,
     ) -> Path:
         """
         Creates a distributable ZIP: body/preview (+ wheel) DDS files, the car XML override and a README.
         The archive mirrors the game folder structure so it can be extracted straight into AMS2.
+        gear_textures: {driver_gear slot key: image} - helmet / suit, written as HELMET_OVERRIDE / OUTFIT_OVERRIDE.
         """
+        from src.core import driver_gear
         from src.core.installer import LiveryInstaller
 
         team_slug = slugify(f"{team_name}_{driver}_{livery_id}")
@@ -66,6 +69,10 @@ class LiveryExporter:
                 },
             )
 
+            gear = driver_gear.build_gear_assets(skin_dir, gear_textures, keep_masters=False) if gear_textures else {}
+            if gear:
+                driver_gear.write_gear_xml(xml_file, livery_id, {k: f"{team_slug}\\{p.name}" for k, p in gear.items()})
+
             # Snippet for people who already have their own <car>.xml
             block_start = xml_file.read_text(encoding="utf-8").find("<LIVERY_OVERRIDE")
             snippet = xml_file.read_text(encoding="utf-8")[block_start:].split("</USER_OVERRIDES>")[0].rstrip()
@@ -75,6 +82,9 @@ class LiveryExporter:
                 wheels_line = "Includes custom wheel rim textures.\n"
             if "FRESNEL" in built:
                 wheels_line += "Includes chrome maps (SPEC + FRESNEL).\n"
+            if gear:
+                wheels_line += ("Includes the driver's " + ", ".join(driver_gear.GEAR_BY_KEY[k].label.lower()
+                                                                     for k in gear) + ".\n")
 
             readme_text = (
                 f"Automobilista 2 Custom Livery: {team_name} #{livery_id}\n"
@@ -99,7 +109,7 @@ class LiveryExporter:
             with zipfile.ZipFile(output_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
                 base_arc = f"Vehicles/Textures/CustomLiveries/Overrides/{car_folder_name}"
                 zf.write(xml_file, f"{base_arc}/{car_folder_name}.xml")
-                for path in built.values():
+                for path in [*built.values(), *gear.values()]:
                     zf.write(path, f"{base_arc}/{team_slug}/{path.name}")
                 zf.write(readme_file, "README.txt")
 

@@ -55,6 +55,7 @@ from src.ui.reference_panel import ReferencePanel
 from src.ui.template_notes_panel import TemplateNotesPanel
 from src.ui.widgets.status_bar import CustomStatusBar
 from src.ui.wheels_panel import WheelsPanel
+from src.ui.driver_gear_panel import DriverGearPanel
 from src.ui.wireframe_panel import WireframePanel
 from src.utils.constants import (
     APP_NAME,
@@ -639,8 +640,11 @@ class InstallWorker(QThread):
         install_kwargs: Optional[dict] = None,
         edge_template: Optional[Image.Image] = None,
         finish_job: Optional[dict] = None,
+        gear: Optional[Tuple[Dict[str, Image.Image], List[str]]] = None,
     ):
         super().__init__()
+        self.gear = gear  # (helmet / suit images to write, slot keys to remove) - see src/core/driver_gear.py
+        self.gear_report: dict = {}
         self.car_folder = car_folder
         self.livery_id = livery_id
         self.team_name = team_name
@@ -676,6 +680,10 @@ class InstallWorker(QThread):
                 finish_textures=finish_textures or None,
                 **self.install_kwargs,
             )
+            if self.gear and (self.gear[0] or self.gear[1]):
+                from src.core.driver_gear import install_gear
+                self.gear_report = install_gear(self.car_folder, self.livery_id, self.gear[0], self.gear[1],
+                                                folder=self.report.get("folder"), backup=False)
             self.success.emit(target_dir, backup)
         except Exception as e:
             self.error.emit(str(e))
@@ -701,8 +709,10 @@ class ExportWorker(QThread):
         extra_textures: Optional[Dict[str, Image.Image]] = None,
         edge_template: Optional[Image.Image] = None,
         finish_job: Optional[dict] = None,
+        gear_textures: Optional[Dict[str, Image.Image]] = None,
     ):
         super().__init__()
+        self.gear_textures = gear_textures or {}
         self.edge_template = edge_template
         self.finish_job = finish_job
         self.base_livery = base_livery
@@ -734,8 +744,30 @@ class ExportWorker(QThread):
                 base_livery=self.base_livery,
                 extra_textures=self.extra_textures,
                 finish_textures=finish_textures or None,
+                gear_textures=self.gear_textures,
             )
             self.success.emit(out_path)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class GearInstallWorker(QThread):
+    """Installs only the helmet / suit textures into a livery slot (the livery itself is left alone)."""
+
+    success = Signal(object)  # report dict
+    error = Signal(str)
+
+    def __init__(self, car_folder: str, livery_id: int, images: Dict[str, Image.Image], remove: List[str],
+                 fallback_folder: str):
+        super().__init__()
+        self.car_folder, self.livery_id, self.images, self.remove = car_folder, livery_id, images, remove
+        self.fallback_folder = fallback_folder
+
+    def run(self):
+        try:
+            from src.core.driver_gear import install_gear
+            self.success.emit(install_gear(self.car_folder, self.livery_id, self.images, self.remove,
+                                           fallback_folder=self.fallback_folder))
         except Exception as e:
             self.error.emit(str(e))
 
@@ -897,8 +929,8 @@ class MainWindow(QMainWindow):
         # Go Menu: the main tabs
         go_menu = menu_bar.addMenu("&Go")
         self._tab_actions = []
-        for i, name in enumerate(["&AI Generation", "&Paint Editor", "&Wheels / Rims", "&Install && Export",
-                                  "&Template Notes"]):
+        for i, name in enumerate(["&AI Generation", "&Paint Editor", "&Wheels / Rims", "&Helmet && Suit",
+                                  "&Install && Export", "&Template Notes"]):
             act = QAction(name, self)
             act.setShortcut(QKeySequence(f"Alt+{i + 1}"))
             act.triggered.connect(lambda _=False, idx=i: self.tabs.setCurrentIndex(idx))
@@ -911,6 +943,9 @@ class MainWindow(QMainWindow):
         action_wheels = QAction("How do &wheels / rims work?", self)
         action_wheels.triggered.connect(self._show_wheels_help)
         help_menu.addAction(action_wheels)
+        action_gear = QAction("How do &helmets && suits work?", self)
+        action_gear.triggered.connect(self._show_gear_help)
+        help_menu.addAction(action_gear)
         action_about = QAction("&About", self)
         action_about.triggered.connect(self._show_about)
         help_menu.addAction(action_about)
@@ -994,6 +1029,25 @@ class MainWindow(QMainWindow):
         wl.addWidget(self.wheels_panel)
         self.tabs.addTab(wheels_tab, "3 · Wheels / Rims")
 
+        # ---------------------------------------------------------------- tab 4: Helmet & Suit
+        self.gear_panel = DriverGearPanel(
+            ai_engine=self.ai_engine,
+            body_provider=self.preview_panel.get_generated_image,
+            context_provider=lambda: (self.deployment_panel.get_team_name(), self.deployment_panel.get_driver()),
+            parent=self,
+        )
+        self.gear_panel.statusMessage.connect(self.status_bar_message)
+        self.gear_panel.busyChanged.connect(self._on_wheels_busy)
+        self.gear_panel.paintEditorRequested.connect(self._open_gear_editor)
+        self.gear_panel.installRequested.connect(self._on_install_gear)
+        self.gear_panel.changed.connect(self._refresh_install_summary)
+        gear_tab = QWidget()
+        gl = QVBoxLayout(gear_tab)
+        gl.setContentsMargins(10, 10, 10, 6)
+        gl.addWidget(self.gear_panel)
+        self.tabs.addTab(gear_tab, "4 · Helmet && Suit")
+        self._gear_tab = gear_tab
+
         # ---------------------------------------------------------------- tab 4: Install & Export
         install_tab = QWidget()
         il = QHBoxLayout(install_tab)
@@ -1014,14 +1068,14 @@ class MainWindow(QMainWindow):
         right.addWidget(self.actions_panel)
         right.addStretch()
         il.addLayout(right, 1)
-        self.tabs.addTab(install_tab, "4 · Install && Export")
+        self.tabs.addTab(install_tab, "5 · Install && Export")
         self._install_tab = install_tab
 
         # ---------------------------------------------------------------- tab 5: Template Notes
         self.template_notes_panel = TemplateNotesPanel(self)
         self.template_notes_panel.statusMessage.connect(self.status_bar_message)
         self.template_notes_panel.notesChanged.connect(self._on_template_notes_changed)
-        self.tabs.addTab(self.template_notes_panel, "5 · Template Notes")
+        self.tabs.addTab(self.template_notes_panel, "6 · Template Notes")
         self.wireframe_panel.notesRequested.connect(
             lambda: self.tabs.setCurrentWidget(self.template_notes_panel))
 
@@ -1072,6 +1126,10 @@ class MainWindow(QMainWindow):
 
         self.deployment_panel.profileChanged.connect(self.wheels_panel.set_profile)
         self.wheels_panel.set_profile(self.deployment_panel.profile)
+        self.deployment_panel.profileChanged.connect(self.gear_panel.set_profile)
+        self.gear_panel.set_profile(self.deployment_panel.profile)
+        self.deployment_panel.configChanged.connect(self._update_gear_target)
+        self._update_gear_target()
 
     def _build_car_chip(self) -> QWidget:
         """
@@ -1188,6 +1246,11 @@ class MainWindow(QMainWindow):
             edits = "<br><span style='color:#ffb74d'>⚠ The Paint Editor has edits that aren't applied yet - " \
                     "you'll be asked to apply them before installing.</span>"
         wheels = " + custom rims" if self.wheels_panel.get_extra_textures() else ""
+        g_images, g_remove = self.gear_panel.gear_to_install(dp.get_car_folder(), dp.get_livery_id())
+        if g_images:
+            wheels += " + helmet / suit"
+        elif g_remove:
+            wheels += " (helmet / suit back to default)"
         update = ""
         plan = self._existing_livery_plan()
         if plan is not None:
@@ -1213,7 +1276,9 @@ class MainWindow(QMainWindow):
             self._sync_editor()
         elif index == 2:
             self.wheels_panel.refresh_palette()
-        if index == 3:
+        elif widget is self._gear_tab:
+            self.gear_panel.refresh_palette()
+        if widget is self._install_tab:
             self._refresh_install_summary()
 
     def _on_revision_changed(self) -> None:
@@ -1277,6 +1342,7 @@ class MainWindow(QMainWindow):
             self._applying_edit = False
         pe.mark_clean(source_key=pp.current_revision())
         self.wheels_panel.refresh_palette()
+        self.gear_panel.refresh_palette()
         self._refresh_install_summary()
         pe._flash(f"Applied as {label} - it's now the current version. Keep painting, or install it from the "
                   "Install & Export tab.")
@@ -1543,6 +1609,7 @@ class MainWindow(QMainWindow):
         else:
             pp.reset_revisions(img, label="v1 (Other AI)")
         self.wheels_panel.refresh_palette()
+        self.gear_panel.refresh_palette()
         extra = f" — {report}" if report else ""
         self.status_bar.show_info(f"Imported {Path(path).name} ({img.size[0]} × {img.size[1]} px){extra}")
         if dialog is not None:
@@ -1552,6 +1619,7 @@ class MainWindow(QMainWindow):
         self._set_busy(False)
         self.preview_panel.set_generated_image(image, is_refinement=False, interaction_id=interaction_id)
         self.wheels_panel.refresh_palette()
+        self.gear_panel.refresh_palette()
         w, h = image.size
         extra = f" — {report}" if report else ""
         self.status_bar.show_info(f"Livery generated ({w} × {h} px){extra}")
@@ -1766,7 +1834,9 @@ class MainWindow(QMainWindow):
 
         extras = meta.get("extra_images") or {}
         self.wheels_panel.load_existing(extras)
+        self.gear_panel.load_existing(meta.get("gear") or {}, (car_folder, int(livery_id)) if car_folder else None)
         self.wheels_panel.refresh_palette()
+        self.gear_panel.refresh_palette()
 
         self.deployment_panel.check_id_collision()
         self._refresh_install_summary()
@@ -2002,6 +2072,100 @@ class MainWindow(QMainWindow):
             self.status_bar.show_info(f"{TEXTURE_SPECS[slot]['label']} updated from the Paint Editor.")
 
     # ==========================================================================
+    # Helmet & Suit (driver gear)
+    # ==========================================================================
+
+    def _update_gear_target(self) -> None:
+        dp = self.deployment_panel
+        self.gear_panel.set_target(dp.get_car_folder(), dp.get_livery_id())
+
+    def _show_gear_help(self):
+        from src.ui.driver_gear_panel import HOW_IT_WORKS
+
+        self.tabs.setCurrentWidget(self._gear_tab)
+        QMessageBox.information(self, "Helmets & suits in AMS2", HOW_IT_WORKS)
+
+    def _open_gear_editor(self, key: str):
+        from src.core.driver_gear import GEAR_BY_KEY
+
+        img = self.gear_panel.get_slot_image(key)
+        if img is None:
+            return
+        guide = self.gear_panel.get_slot_original(key)
+        editor = LiveryPaintEditor(
+            base_image=img,
+            guide_image=guide,
+            title=f"Helmet & Suit Paint Editor — {GEAR_BY_KEY[key].label}",
+            parent=self,
+        )
+        editor.doc.guide_opacity = 0.0 if guide is None else 0.25
+        editor.sl_guide.setValue(int(editor.doc.guide_opacity * 100))
+        editor.showMaximized()
+        if editor.exec() == QDialog.DialogCode.Accepted and editor.result_image() is not None:
+            self.gear_panel.set_slot_image(key, editor.result_image())
+            self.status_bar.show_info(f"{GEAR_BY_KEY[key].label} updated from the Paint Editor.")
+
+    @staticmethod
+    def _gear_report_text(report: dict) -> str:
+        from src.core.driver_gear import GEAR_BY_KEY
+
+        parts = []
+        if report.get("built"):
+            parts.append("Helmet / suit installed: " + ", ".join(GEAR_BY_KEY[k].label for k in report["built"]))
+        if report.get("removed"):
+            parts.append("Back to the default: " + ", ".join(GEAR_BY_KEY[k].label for k in report["removed"]))
+        return "\n".join(parts)
+
+    def _after_gear_install(self, report: dict) -> None:
+        from src.core.driver_gear import GEAR_BY_KEY
+
+        folder = report.get("folder", "")
+        rel = {k: f"{folder}\\{GEAR_BY_KEY[k].file}.dds" for k in report.get("built", [])}
+        dp = self.deployment_panel
+        self.gear_panel.mark_installed(dp.get_car_folder(), dp.get_livery_id(), rel)
+
+    def _on_install_gear(self):
+        dp = self.deployment_panel
+        car, livery_id = dp.get_car_folder(), dp.get_livery_id()
+        if not car:
+            QMessageBox.warning(self, "Helmet & Suit", "Pick the car first (top right, or the Install & Export tab).")
+            return
+        images, remove = self.gear_panel.gear_to_install(car, livery_id)
+        if not images and not remove:
+            QMessageBox.information(self, "Helmet & Suit", "Nothing to install - load or edit a texture first.")
+            return
+        xml_path = LiveryInstaller.get_car_xml_path(car)
+        entry = XMLManager.check_collision(xml_path, livery_id)
+        if entry is None:
+            res = QMessageBox.question(
+                self, "Helmet & Suit",
+                f"There is no custom livery in slot #{livery_id} of {car} yet.\n\n"
+                "AMS2 shows custom helmets and suits with a custom livery in the same slot. Install them anyway? "
+                "(Installing your livery into this slot later keeps them.)",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if res != QMessageBox.StandardButton.Yes:
+                return
+        name = (entry or {}).get("name") or dp.get_team_name()
+        self._set_busy(True, f"Installing helmet / suit into {car} #{livery_id}...")
+        self._gear_install_worker = GearInstallWorker(
+            car, livery_id, images, remove, slugify(f"{dp.get_team_name()}_{dp.get_driver()}_{livery_id}"))
+        self._gear_install_worker.success.connect(lambda rep, n=name: self._on_gear_install_success(rep, n))
+        self._gear_install_worker.error.connect(self._on_install_error)
+        self._gear_install_worker.start()
+
+    def _on_gear_install_success(self, report: dict, name: str):
+        self._set_busy(False)
+        self._after_gear_install(report)
+        dp = self.deployment_panel
+        msg = (f"{self._gear_report_text(report)}\n\nSlot #{dp.get_livery_id()} ({name}) of {dp.get_car_folder()}, "
+               f"folder {report.get('folder')}.\n")
+        if report.get("backup"):
+            msg += f"Backup created: {report['backup'].name}\n"
+        msg += "\nIf AMS2 is running, restart it - it keeps the old textures until then."
+        self.status_bar.show_info("Helmet / suit installed.")
+        QMessageBox.information(self, "Helmet & Suit installed", msg)
+
+    # ==========================================================================
     # Installation Workflow
     # ==========================================================================
 
@@ -2025,7 +2189,7 @@ class MainWindow(QMainWindow):
         if not car_folder:
             QMessageBox.warning(self, "Invalid Car Folder",
                                 "Pick the car at the top right of the window (or Car Folder on the Install & Export tab).")
-            self.tabs.setCurrentIndex(3)
+            self.tabs.setCurrentWidget(self._install_tab)
             return
         if not self._confirm_slot_overwrite(car_folder, livery_id):
             return
@@ -2037,6 +2201,9 @@ class MainWindow(QMainWindow):
 
         wheels = self.wheels_panel.get_extra_textures()
         wheel_txt = " + custom rims" if wheels else ""
+        gear = self.gear_panel.gear_to_install(car_folder, livery_id)
+        if gear[0]:
+            wheel_txt += " + helmet / suit"
         plan = self._existing_livery_plan()
         install_kwargs = dict(plan["kwargs"]) if plan else {}
         finish_job = self._finish_job(plan)
@@ -2071,6 +2238,7 @@ class MainWindow(QMainWindow):
             install_kwargs=install_kwargs,
             edge_template=self.wireframe_panel.get_wireframe(),
             finish_job=finish_job,
+            gear=gear,
         )
         self._install_worker.success.connect(self._on_install_success)
         self._install_worker.error.connect(self._on_install_error)
@@ -2093,6 +2261,10 @@ class MainWindow(QMainWindow):
             msg += "Custom wheel rims installed too.\n\n"
         if "FRESNEL" in report.get("built", []):
             msg += "Chrome maps written (body_spec.dds + body_fresnel.dds).\n\n"
+        gear_report = getattr(self.sender(), "gear_report", None) or {}
+        if gear_report:
+            msg += self._gear_report_text(gear_report) + "\n\n"
+            self._after_gear_install(gear_report)
         if backup_path:
             msg += f"Backup created:\n{backup_path.name}"
         else:
@@ -2239,6 +2411,7 @@ class MainWindow(QMainWindow):
             extra_textures=self.wheels_panel.get_extra_textures(),
             edge_template=self.wireframe_panel.get_wireframe(),
             finish_job=finish_job,
+            gear_textures=self.gear_panel.gear_to_install("", 0)[0],
         )
         self._export_worker.success.connect(self._on_export_success)
         self._export_worker.error.connect(self._on_export_error)
@@ -2297,7 +2470,8 @@ class MainWindow(QMainWindow):
                 return
         self.paint_editor.save_workspace()
         workers = [self._gen_worker, self._refine_worker, self._install_worker,
-                   self._quick_install_worker, self._export_worker, getattr(self.wheels_panel, "_worker", None)]
+                   self._quick_install_worker, self._export_worker, getattr(self.wheels_panel, "_worker", None),
+                   getattr(self.gear_panel, "_worker", None), getattr(self, "_gear_install_worker", None)]
         running = [w for w in workers if w is not None and w.isRunning()]
         if running:
             res = QMessageBox.question(

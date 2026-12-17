@@ -347,6 +347,14 @@ class LiveryInstaller:
                     print(f"[LiveryInstaller] Could not load {name} texture: {e}")
         meta["extra_images"] = extra_images
 
+        # Helmet / suit (HELMET_OVERRIDE / OUTFIT_OVERRIDE blocks with the same id) - see src/core/driver_gear.py
+        try:
+            from src.core.driver_gear import load_livery_gear
+            meta["gear"] = load_livery_gear(car_folder_name, livery_id)
+        except Exception as e:
+            print(f"[LiveryInstaller] Could not load helmet / suit textures: {e}")
+            meta["gear"] = {}
+
         # Where every loaded file came from, so a later install can reuse the ones the user didn't touch
         source_paths: Dict[str, str] = {"BODY": meta.get("texture_path", "")}
         if preview_image is not None:
