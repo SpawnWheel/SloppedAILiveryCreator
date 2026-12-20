@@ -556,6 +556,9 @@ GUIDES: List[Dict] = [
              "over.", "tool:panel"),
             ("Place the logo",
              "Paint > Place Image (PNG with transparency is best, JPG works too).", "place"),
+            ("Or let the AI make them",
+             "✨ AI Edit (Ctrl+Shift+A) > Stickers makes transparent logos, numbers or names for the selected areas, "
+             "each on its own layer.", None),
             ("Remove a white background",
              "Livery > Remove Logo Background makes the background colour transparent. Letters inside the logo "
              "are kept.", "remove_bg"),

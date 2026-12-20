@@ -68,7 +68,8 @@ class EditorDocument(QObject):
         self._below: Optional[QImage] = None
         self._above: Optional[QImage] = None
         self._cache_valid = False
-        self.dirty = False
+        self.dirty = False           # changed since it was last applied as a version
+        self.unsaved = False         # changed since it was last opened / saved as a project file
 
     # ------------------------------------------------------------------ basics
     @property
@@ -96,6 +97,7 @@ class EditorDocument(QObject):
 
     def mark_dirty(self) -> None:
         self.dirty = True
+        self.unsaved = True
 
     def rect(self) -> QRect:
         return QRect(0, 0, self.width, self.height)
@@ -644,7 +646,7 @@ class EditorDocument(QObject):
         self.active_index = active if active >= 0 else len(layers) - 1
         self.undo.clear()
         self._structure_changed()
-        self.dirty = False
+        self.dirty = self.unsaved = False
 
     # ------------------------------------------------------------------ internals
     def _structure_changed(self) -> None:

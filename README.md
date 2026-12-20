@@ -102,9 +102,16 @@ A desktop application in Python (PySide6) that automates the creation and instal
    - Soft brushes (hardness), gradients (to background colour or to transparent), template-aware bucket fill,
      recent colours + hex entry, layer drag-to-reorder, right-click canvas menu.
    - Your template is shown over the paint (opacity + blend mode). Never exported.
+   - **✨ AI Edit** (`Ctrl+Shift+A`) — select one or more areas, describe what you want, and choose what the AI makes:
+     - **🖌 Edit paint** repaints the selected areas (a new paint layer, with the car's own finish).
+     - **🏷 Stickers** makes logos, numbers or names with a transparent background (Nano Banana 3). Each sticker is
+       its own layer in *STICKERS & DECALS* that you can move anywhere, so only the logo itself gets the glossy
+       sticker finish in game - the matte / metallic / chrome paint around it keeps its own.
    - **Apply as New Version** adds `vN (Hand-painted)` and keeps you in the editor; re-opening that version restores all
-     layers. Installing / exporting with unapplied edits asks whether to apply them first. Layered projects save as
-     `.ams2paint` (panel clips and panel names included).
+     layers. Installing / exporting with unapplied edits asks whether to apply them first.
+   - **Save your work** with *File ▸ Save Project* (`Ctrl+S`) or *Save Project As* (`Ctrl+Shift+S`), and open it again
+     with *File ▸ Open Project* (`Ctrl+O`). A project is one `.ams2paint` file with every layer, panel clip and panel
+     name. To install an opened project, click **Apply as New Version** first.
 
 13. **📋 Copy for Other AI** — use ChatGPT, Gemini web or any other image AI instead of the built-in Gemini call:
    - The button next to **⚡ Generate Livery** (or *File > Copy Prompt + Images for Other AI*, `Ctrl+Shift+C`) writes a

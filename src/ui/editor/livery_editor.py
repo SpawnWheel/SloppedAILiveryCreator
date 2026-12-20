@@ -262,6 +262,8 @@ class PaintEditorWidget(QMainWindow):
     finishesChanged = Signal()          # a layer's in-game finish changed (chrome / sticker / ...)
     # (flattened PIL image, selection mask uint8 h x w, notes, [(reference PIL image, label), ...])
     aiEditRequested = Signal(object, object, str, object)
+    # same arguments, but the AI should make transparent stickers for the selected areas (AI Edit panel > Stickers)
+    aiStickersRequested = Signal(object, object, str, object)
 
     def __init__(self, parent: Optional[QWidget] = None, embedded: bool = True):
         super().__init__(parent)
@@ -278,6 +280,7 @@ class PaintEditorWidget(QMainWindow):
         self._slider_before = None
         self._has_content = False
         self.source_key = None
+        self.project_path: Optional[str] = None    # the .ams2paint file Save writes to
         self._recent: List[QColor] = []
         self._clipboard_origin: Optional[QRect] = None
         self._last_selection: Optional[np.ndarray] = None
@@ -339,10 +342,11 @@ class PaintEditorWidget(QMainWindow):
         self._rebuild_livery_palette()
         self.source_key = source_key
         self._last_selection = None
+        self.project_path = None
         self._set_empty(False)
         self.canvas.fit()
         self._update_guide_label()
-        self.doc.dirty = False
+        self.doc.dirty = self.doc.unsaved = False
 
     def new_canvas(self, w: int = 4096, h: int = 4096, color: Optional[QColor] = QColor(255, 255, 255),
                    guide_image: Optional[Image.Image] = None) -> None:
@@ -357,6 +361,7 @@ class PaintEditorWidget(QMainWindow):
         self._palette_source = None
         self._rebuild_livery_palette()
         self.source_key = "blank"
+        self.project_path = None
         self._set_empty(False)
         self.canvas.fit()
         self.doc.dirty = True
@@ -370,7 +375,12 @@ class PaintEditorWidget(QMainWindow):
         return self._has_content
 
     def is_dirty(self) -> bool:
-        return self._has_content and self.doc.dirty and self.doc.undo.can_undo()
+        """Holds something that isn't applied as a version yet. An opened project counts right away."""
+        return self._has_content and self.doc.dirty and (self.doc.undo.can_undo() or self.source_key == "project")
+
+    def has_unsaved_changes(self) -> bool:
+        """is_dirty(), and it isn't in a project file either: closing it would lose work."""
+        return self.is_dirty() and self.doc.unsaved
 
     def mark_clean(self, source_key=None) -> None:
         self.doc.dirty = False
@@ -454,7 +464,7 @@ class PaintEditorWidget(QMainWindow):
         b2 = QPushButton("New Blank Canvas…")
         b2.clicked.connect(self._new_canvas_dialog)
         v.addWidget(b2)
-        b3 = QPushButton("Open Layered Project (.ams2paint)…")
+        b3 = QPushButton("Open Saved Project (.ams2paint)…")
         b3.clicked.connect(lambda: self._open_project())
         v.addWidget(b3)
         b4 = QPushButton("📖  Step-by-step guides (F1)")
@@ -698,8 +708,9 @@ class PaintEditorWidget(QMainWindow):
             b.clicked.connect(self.cancelRequested.emit)
             bar.addWidget(b)
         self.btn_ai_bar = QPushButton("✨ AI Edit")
-        self.btn_ai_bar.setToolTip("Edit the selected areas with AI (Ctrl+Shift+A): select with Lasso / Marquee / "
-                                   "Panel Select, describe the change, and the result comes back as a new layer")
+        self.btn_ai_bar.setToolTip("Edit the paint of the selected areas, or make transparent stickers for them, with "
+                                   "AI (Ctrl+Shift+A): select with Lasso / Marquee / Panel Select, describe what you "
+                                   "want, and the result comes back on new layers")
         self.btn_ai_bar.clicked.connect(self._show_ai_panel)
         self.act_ai_bar = bar.addWidget(self.btn_ai_bar)   # a toolbar widget is shown / hidden via its action
         self.act_ai_bar.setVisible(False)
@@ -1321,8 +1332,10 @@ class PaintEditorWidget(QMainWindow):
 
         m_doc = QMenu("&Paint", self)
         m_doc.addAction(A("new", "New Blank Canvas…", self._new_canvas_dialog))
-        m_doc.addAction(A("open_proj", "Open Layered Project…", lambda: self._open_project()))
-        m_doc.addAction(A("save_proj", "Save Layered Project…", self._save_project, "Ctrl+S"))
+        if not self.embedded:       # in the main window these are in its File menu, and work from every tab
+            m_doc.addAction(A("open_proj", "Open Project…", lambda: self._open_project(), "Ctrl+O"))
+            m_doc.addAction(A("save_proj", "Save Project", self._save_project, "Ctrl+S"))
+            m_doc.addAction(A("save_proj_as", "Save Project As…", lambda: self._save_project(True), "Ctrl+Shift+S"))
         m_doc.addSeparator()
         m_doc.addAction(A("place", "Place Image / Decal…", self._import_decal, "Ctrl+Shift+P"))
         m_doc.addAction(A("export_png", "Export Flattened PNG…", self._export_png, "Ctrl+Shift+E"))
@@ -2848,35 +2861,55 @@ class PaintEditorWidget(QMainWindow):
         return ProjectData(self.doc.width, self.doc.height, [snapshot_layer(l) for l in self.doc.layers], guide_png,
                            {"panel_names": self.doc.panel_names()})
 
-    def _save_project(self) -> None:
+    def _save_project(self, save_as: bool = False) -> bool:
+        """Saves all layers to the project's own file; asks where the first time, and always for Save As."""
         if not self._has_content:
-            return
-        path, _ = QFileDialog.getSaveFileName(self, "Save layered project", "livery" + PROJECT_EXT,
-                                              f"Livery Paint Project (*{PROJECT_EXT})")
-        if not path:
-            return
-        if not path.lower().endswith(PROJECT_EXT):
-            path += PROJECT_EXT
+            return False
+        path = self.project_path
+        if save_as or not path:
+            path, _ = QFileDialog.getSaveFileName(self, "Save Project As", path or "livery" + PROJECT_EXT,
+                                                  f"Livery Paint Project (*{PROJECT_EXT})")
+            if not path:
+                return False
+            if not path.lower().endswith(PROJECT_EXT):
+                path += PROJECT_EXT
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             save_project(path, self.project_data())
-            self._flash(f"Saved project: {Path(path).name}")
         except Exception as e:
-            QMessageBox.critical(self, "Save failed", str(e))
-        finally:
             QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Save failed", str(e))
+            return False
+        QApplication.restoreOverrideCursor()
+        self.project_path = path
+        self.doc.unsaved = False
+        self._flash(f"Saved project: {Path(path).name}")
+        return True
 
-    def _open_project(self, path: Optional[str] = None) -> None:
+    def ask_project_path(self) -> str:
+        """The project file the user picks to open ("" = cancelled)."""
+        return QFileDialog.getOpenFileName(self, "Open Project", self.project_path or "",
+                                           f"Livery Paint Project (*{PROJECT_EXT})")[0]
+
+    def _open_project(self, path: Optional[str] = None) -> bool:
+        path = path or self.ask_project_path()
         if not path:
-            path, _ = QFileDialog.getOpenFileName(self, "Open layered project", "",
-                                                  f"Livery Paint Project (*{PROJECT_EXT})")
-        if not path:
-            return
+            return False
+        if self.has_unsaved_changes():
+            res = QMessageBox.question(self, "Discard edits?",
+                                       f"Open {Path(path).name} and discard the current unsaved edits?",
+                                       QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                                       QMessageBox.StandardButton.Cancel)
+            if res != QMessageBox.StandardButton.Discard:
+                return False
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             data = load_project(path)
         except Exception as e:
+            QApplication.restoreOverrideCursor()
             QMessageBox.critical(self, "Open failed", f"Could not open project:\n{e}")
-            return
+            return False
+        QApplication.restoreOverrideCursor()
         if self._has_content and (data.width, data.height) != (self.doc.width, self.doc.height):
             QMessageBox.information(self, "Size changed",
                                     f"That project is {data.width}×{data.height}; the canvas now uses that size.")
@@ -2884,8 +2917,12 @@ class PaintEditorWidget(QMainWindow):
         self.load(None, None, data, source_key="project")
         if guide is not None:
             self.doc.set_guide(guide)
+        self.project_path = str(path)
         self.doc.dirty = True
-        self._flash(f"Opened project: {Path(path).name}")
+        self.doc.unsaved = False
+        self._flash(f"Opened project: {Path(path).name}" + (
+            ". Click Apply as New Version when you want to install it." if self.embedded else ""))
+        return True
 
     def _export_png(self) -> None:
         if not self._has_content:
@@ -2965,20 +3002,33 @@ class PaintEditorWidget(QMainWindow):
         v = QVBoxLayout(w)
         v.setContentsMargins(8, 8, 8, 8)
         v.setSpacing(6)
-        steps = QLabel("Select with Lasso (L), Marquee (M) or Panel Select (Shift adds areas), describe the change, "
-                       "then Edit. Only the selection changes; the result arrives as a new layer on top.")
-        steps.setWordWrap(True)
-        steps.setProperty("dim", True)
-        v.addWidget(steps)
+        # what the AI makes: new paint for the selection, or transparent stickers on top of it
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self.btn_ai_paint = QPushButton("🖌 Edit paint")
+        self.btn_ai_paint.setToolTip("Repaints the selected areas. The result is paint: in game it gets the car's "
+                                     "finish (gloss, matte, chrome...).")
+        self.btn_ai_stickers = QPushButton("🏷 Stickers")
+        self.btn_ai_stickers.setToolTip("Makes logos, numbers or names with a transparent background for the selected "
+                                        "areas.\nThe paint underneath isn't touched. Each sticker is its own layer in "
+                                        "STICKERS & DECALS:\nglossy vinyl in game, also on matte, metallic or chrome "
+                                        "cars.")
+        self.ai_mode_group = QButtonGroup(self)
+        for b in (self.btn_ai_paint, self.btn_ai_stickers):
+            b.setCheckable(True)
+            self.ai_mode_group.addButton(b)
+            row.addWidget(b)
+        v.addLayout(row)
+        self.lbl_ai_steps = QLabel("")
+        self.lbl_ai_steps.setWordWrap(True)
+        self.lbl_ai_steps.setProperty("dim", True)
+        v.addWidget(self.lbl_ai_steps)
         self.lbl_ai_sel = QLabel("")
         self.lbl_ai_sel.setWordWrap(True)
         self.lbl_ai_sel.setStyleSheet("font-weight: bold;")
         v.addWidget(self.lbl_ai_sel)
         self.txt_ai = _AiNotesEdit()
         self.txt_ai.imagesPasted.connect(self._ai_add_refs)
-        self.txt_ai.setPlaceholderText("e.g. \"add 'BORN RACING' in the same font as the driver name\", "
-                                       "\"put the logo from reference 1 here\" or "
-                                       "\"1: make the 22 smaller, 2: continue the tartan here\"")
         self.txt_ai.setMinimumHeight(60)
         self.txt_ai.setMaximumHeight(96)
         v.addWidget(self.txt_ai)
@@ -3024,7 +3074,42 @@ class PaintEditorWidget(QMainWindow):
         tips.setProperty("dim", True)
         v.addWidget(tips)
         v.addStretch(1)
+
+        (self.btn_ai_stickers if self._saved_ai_mode() == "stickers" else self.btn_ai_paint).setChecked(True)
+        self.ai_mode_group.buttonClicked.connect(lambda _b: self._ai_mode_changed())
+        self._ai_mode_changed()
         return w
+
+    def _saved_ai_mode(self) -> str:
+        if not self.embedded:
+            return "paint"
+        try:
+            from src.core.config import config
+
+            return str(config.get("editor_ai_mode", "paint"))
+        except Exception:
+            return "paint"
+
+    def ai_mode(self) -> str:
+        """What the AI Edit panel makes: "paint" (repaint the selection) or "stickers" (transparent stickers)."""
+        return "stickers" if self.btn_ai_stickers.isChecked() else "paint"
+
+    def _ai_mode_changed(self) -> None:
+        if self.ai_mode() == "stickers":
+            self.lbl_ai_steps.setText(
+                "Select where the stickers go with Lasso (L), Marquee (M) or Panel Select (Shift adds areas), describe "
+                "them, then Make stickers. They arrive with a transparent background, each on its own layer, so you "
+                "can move, scale and delete them.")
+            self.txt_ai.setPlaceholderText("e.g. \"a Castrol and a Brembo logo\", \"race number 57, white with a blue "
+                                           "outline\" or \"1: the logo from reference 1, 2: NONNY RAT in the same font "
+                                           "as the door\"")
+        else:
+            self.lbl_ai_steps.setText(
+                "Select with Lasso (L), Marquee (M) or Panel Select (Shift adds areas), describe the change, then "
+                "Edit. Only the selection changes; the result arrives as a new paint layer on top.")
+            self.txt_ai.setPlaceholderText("e.g. \"continue the tartan here\", \"make this panel carbon fibre\" or "
+                                           "\"1: fade to black, 2: remove the flames\"")
+        self._ai_refresh()
 
     def set_ai_edit_available(self, on: bool) -> None:
         """The host window handles aiEditRequested (the wheel-rim dialog doesn't)."""
@@ -3057,7 +3142,8 @@ class PaintEditorWidget(QMainWindow):
             self.lbl_ai_sel.setText(f"{n} area{'s' if n != 1 else ''} selected{size}{more}")
         busy = self._ai_job is not None
         self.btn_ai_run.setEnabled(self.ai_available and sel.active and not busy)
-        self.btn_ai_run.setText("Working..." if busy else "✨ Edit selection with AI")
+        self.btn_ai_run.setText("Working..." if busy else "✨ Make stickers for selection"
+                                if self.ai_mode() == "stickers" else "✨ Edit selection with AI")
         if not self.ai_available:
             self.btn_ai_run.setToolTip("AI edits are available in the Paint Editor tab of the main window.")
         show = n > 1 and self.dock_ai.isVisible()
@@ -3075,18 +3161,22 @@ class PaintEditorWidget(QMainWindow):
             return
         notes = self.txt_ai.toPlainText().strip()
         if not notes:
-            self._flash("AI Edit: describe what the AI should change in the selected area.")
+            self._flash("AI Edit: describe " + ("the stickers you want in the selected area."
+                                                if self.ai_mode() == "stickers" else
+                                                "what the AI should change in the selected area."))
             self.txt_ai.setFocus()
             return
         mask = sel.copy_mask()
         base = qimage_to_pil(self.doc.flatten())
-        self._ai_job = {"mask": mask, "notes": notes, "reset": self.doc.reset_count,
+        mode = self.ai_mode()
+        self._ai_job = {"mask": mask, "notes": notes, "reset": self.doc.reset_count, "mode": mode,
                         "size": (self.doc.width, self.doc.height)}
         self._ai_since = time.monotonic()
         self._ai_timer.start()
         self._ai_tick()
         self._ai_refresh()
-        self.aiEditRequested.emit(base, mask, notes, list(self._ai_refs))
+        request = self.aiStickersRequested if mode == "stickers" else self.aiEditRequested
+        request.emit(base, mask, notes, list(self._ai_refs))
 
     # ------------------------------------------------------------------ AI Edit reference images
     AI_MAX_REFS = 6
@@ -3164,18 +3254,53 @@ class PaintEditorWidget(QMainWindow):
             return
         s = int(time.monotonic() - self._ai_since)
         self.lbl_ai_status.setText(f"⏳ Working... {s // 60}:{s % 60:02d} (usually 30-90 s). You can keep painting - "
-                                   f"the result lands as a new layer on top.")
+                                   + ("each sticker lands on its own layer." if self._ai_job["mode"] == "stickers"
+                                      else "the result lands as a new layer on top."))
 
-    def ai_edit_finished(self, result: Image.Image, note: str = "") -> None:
-        """The AI's answer (the whole sheet, only the selected areas changed) -> a new layer holding just those."""
+    def _ai_take_job(self) -> Optional[dict]:
+        """Ends the running AI job. Returns it, or None when its result has nowhere to go any more."""
         job, self._ai_job = self._ai_job, None
         self._ai_timer.stop()
         if job is None:
-            return
+            return None
         if job["reset"] != self.doc.reset_count or job["size"] != (self.doc.width, self.doc.height):
             self.lbl_ai_status.setText("Another livery was loaded while the AI was working, so its result was "
                                        "dropped.")
             self._ai_refresh()
+            return None
+        return job
+
+    def ai_stickers_finished(self, stickers: list, note: str = "") -> None:
+        """The AI's stickers (src/core/stickers.py Sticker objects) -> one movable layer each in STICKERS & DECALS.
+        Not clipped: stickers.split() already fitted them to the selected areas, and a clip would stop them from being
+        moved anywhere else. One undo step for all of them."""
+        job = self._ai_take_job()
+        if job is None:
+            return
+        if not stickers:
+            self.ai_edit_failed("the AI didn't draw any stickers in the selection. Try describing them differently.")
+            return
+        words = " ".join(job["notes"].split())
+        words = words[:22] + "…" if len(words) > 22 else words
+        n = len(stickers)
+        layers = []
+        for i, st in enumerate(stickers):
+            layer = ImageLayer(f"Sticker{f' {i + 1}' if n > 1 else ''}: {words}", pil_to_qimage(st.image))
+            layer.x, layer.y = st.x, st.y
+            layer.sx = layer.sy = st.scale
+            layers.append(layer)
+        self.doc.rearrange(self.doc.layers + layers, {}, layers[-1], "AI stickers" if n > 1 else "AI sticker")
+        msg = (f"{n} stickers added, each on its own layer" if n > 1 else "Sticker added on its own layer") + \
+            (f" - {note}" if note else "") + \
+            ". Press V to move or scale it anywhere on the livery."
+        self.lbl_ai_status.setText("✅ " + msg)
+        self._flash(msg)
+        self._ai_refresh()
+
+    def ai_edit_finished(self, result: Image.Image, note: str = "") -> None:
+        """The AI's answer (the whole sheet, only the selected areas changed) -> a new layer holding just those."""
+        job = self._ai_take_job()
+        if job is None:
             return
         w, h = job["size"]
         rgba = np.asarray(result.convert("RGBA").resize((w, h), Image.Resampling.LANCZOS)
@@ -3202,10 +3327,11 @@ class PaintEditorWidget(QMainWindow):
         self._ai_refresh()
 
     def ai_edit_failed(self, message: str) -> None:
+        what = "Stickers" if self._ai_job is not None and self._ai_job["mode"] == "stickers" else "AI edit"
         self._ai_job = None
         self._ai_timer.stop()
-        self.lbl_ai_status.setText(f"❌ AI edit failed: {message}")
-        self._flash(f"AI edit failed: {message}")
+        self.lbl_ai_status.setText(f"❌ {what} failed: {message}")
+        self._flash(f"{what} failed: {message}")
         self._ai_refresh()
 
     # ================================================================== workspace
@@ -3234,6 +3360,7 @@ class PaintEditorWidget(QMainWindow):
             from src.core.config import config
 
             config.set("editor_workspace", base64.b64encode(bytes(self.saveState(WORKSPACE_VERSION))).decode())
+            config.set("editor_ai_mode", self.ai_mode())
         except Exception:
             pass
 

@@ -654,12 +654,6 @@ class NotesCanvas(QWidget):
 
     def _paint_areas(self, p: QPainter, notes: tn.TemplateNotes, lw: float, edge: float) -> None:
         """Same look as template_notes._draw_areas (outline + label), plus a light fill so they're easy to grab."""
-        W, H = self.img_size
-        px = max(12.0, round(tn.NOTE_FONT * max(W, H)))
-        f = QFont("Arial")
-        f.setBold(True)
-        f.setPixelSize(int(px))
-        fm = QFontMetricsF(f)
         for i, a in enumerate(notes.areas):
             path = self.area_path(a)
             if path.isEmpty():
@@ -680,16 +674,28 @@ class NotesCanvas(QWidget):
                 p.setPen(Qt.PenStyle.NoPen)
                 p.drawPath(path)
                 p.restore()
-            label = tn.area_label(i, a)
-            br = path.boundingRect()
-            pad = edge * 2
-            box = QRectF(br.left() + pad, br.top() + pad, fm.horizontalAdvance(label) + 2 * pad, fm.height() + pad)
-            p.setFont(f)
-            p.setPen(QPen(QColor(0, 0, 0), edge))
+            lab = tn.area_label_layout(i, a, self.img_size)
+            if lab is None:
+                continue
+            l, t, r, b = lab.box
+            p.setPen(QPen(QColor(0, 0, 0), max(1.0, edge * lab.scale)))
             p.setBrush(_qc(rgb))
-            p.drawRect(box)
-            p.setPen(QColor(0, 0, 0))
-            p.drawText(QPointF(box.left() + pad, box.top() + pad / 2 + fm.ascent()), label)
+            p.drawRect(QRectF(l, t, r - l, b - t))
+            # as outlines, not drawText: small text stays sharp and exactly in its box when zoomed in
+            f = QFont("Arial")
+            f.setBold(True)
+            f.setPixelSize(100)
+            fm = QFontMetricsF(f)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0))
+            for line, y in zip(lab.lines, lab.baselines):
+                text = QPainterPath()
+                text.addText(-fm.horizontalAdvance(line) / 2, 0, f, line)
+                p.save()
+                p.translate((l + r) / 2, y)
+                p.scale(lab.px / 100.0, lab.px / 100.0)
+                p.drawPath(text)
+                p.restore()
 
     @staticmethod
     def _outlined_text(p: QPainter, centre: QPointF, text: str, px: float, colour: QColor, edge: float) -> None:

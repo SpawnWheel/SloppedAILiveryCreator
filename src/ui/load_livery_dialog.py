@@ -31,6 +31,7 @@ from src.core.dds_converter import DDSConverter
 from src.core.image_io import load_any_image
 from src.core.installer import LiveryInstaller
 from src.core.xml_manager import XMLManager
+from src.ui.editor.layers import PROJECT_EXT
 from src.utils.constants import SUPPORTED_IMAGE_EXTS
 
 
@@ -43,6 +44,7 @@ class LoadLiveryDialog(QDialog):
     # (texture, preview, car, id, team_name, meta)
     # meta: {"base_livery": str, "extra_images": {NAME: Image}, "source": {car, livery_id, paths, stamps} or None}
     liverySelected = Signal(object, object, str, int, str, object)
+    projectSelected = Signal(str)       # a saved Paint Editor project (.ams2paint) was picked instead of an image
 
     def __init__(self, initial_car: str = "", parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -136,7 +138,7 @@ class LoadLiveryDialog(QDialog):
         file_layout.setContentsMargins(10, 10, 10, 10)
         file_layout.setSpacing(10)
 
-        file_prompt = QLabel("Load any raw 2D livery file (.dds, .png, .jpg, .tga):")
+        file_prompt = QLabel("Load any raw 2D livery file (.dds, .png, .jpg, .tga) or a saved project (.ams2paint):")
         file_prompt.setStyleSheet("color: #b0b8c6; font-size: 11px;")
         file_layout.addWidget(file_prompt)
 
@@ -250,10 +252,16 @@ class LoadLiveryDialog(QDialog):
             self.list_liveries.setCurrentRow(0)
 
     def _browse_file(self):
-        filter_str = "Livery Files (*.dds *.png *.jpg *.jpeg *.tga *.bmp *.webp *.psd);;All Files (*.*)"
+        filter_str = (f"Livery Files (*.dds *.png *.jpg *.jpeg *.tga *.bmp *.webp *.psd *{PROJECT_EXT});;"
+                      "All Files (*.*)")
         fpath, _ = QFileDialog.getOpenFileName(self, "Open Existing Livery Texture", "", filter_str)
         if fpath:
             self.edit_file_path.setText(fpath)
+            self.selected_texture = None
+            if fpath.lower().endswith(PROJECT_EXT):
+                self.lbl_file_info.setText(f"✅ {Path(fpath).name} - opens in the Paint Editor with all its layers")
+                self.lbl_file_info.setStyleSheet("color: #81c784; font-weight: bold; padding: 20px;")
+                return
             try:
                 p = Path(fpath)
                 img = load_any_image(p)
@@ -309,6 +317,10 @@ class LoadLiveryDialog(QDialog):
                 QMessageBox.critical(self, "Load Error", f"Failed to load installed livery:\n{e}")
         else:
             # From file
+            if self.edit_file_path.text().strip().lower().endswith(PROJECT_EXT):
+                self.accept()
+                self.projectSelected.emit(self.edit_file_path.text().strip())
+                return
             if self.selected_texture is None:
                 path_str = self.edit_file_path.text().strip()
                 if not path_str:

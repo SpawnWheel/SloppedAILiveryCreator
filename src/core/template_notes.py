@@ -27,6 +27,7 @@ import json
 import math
 import textwrap
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -48,6 +49,7 @@ ARROW_LENGTH = 0.07                 # arrow length as a fraction of the sheet's 
 NOTE_FONT = 0.0125                  # note text height as a fraction of the sheet's long side
 NOTE_WRAP = 28                      # characters per line before a note wraps
 MAX_NOTE_CHARS = 140
+AREA_LABEL_MIN = 0.0034             # smallest area label text; below this only "A1" is shown
 
 # Lasso areas: kind -> (outline colour, label shown on Image 1 / in the editor)
 AREA_KINDS = {
@@ -292,6 +294,116 @@ def area_label(index: int, area: NoteArea) -> str:
     return f"A{index + 1}" if area.kind == "note" else f"A{index + 1} {tag}"
 
 
+@dataclass(frozen=True)
+class AreaLabel:
+    """Where an area's label goes, in pixels of the sheet: text lines in a box that fits inside the outline."""
+    lines: Tuple[str, ...]
+    px: int                                     # font size
+    box: Tuple[float, float, float, float]      # l, t, r, b
+    baselines: Tuple[float, ...]                # y of each line; every line is centred on the box
+    scale: float                                # 1.0 = full size, smaller in a small area (for the border width)
+
+
+_LABEL_PAD, _LABEL_GAP, _LABEL_MARGIN = 0.28, 0.32, 0.12     # box padding, line gap, gap to the outline (x font size)
+
+
+@lru_cache(maxsize=256)
+def _text_extent(text: str) -> Tuple[float, float]:
+    """(width, capital height) of bold label text at font size 1."""
+    f = _font(200)
+    cap = f.getbbox("A", anchor="ls")
+    return f.getlength(text) / 200.0, -cap[1] / 200.0
+
+
+def _label_box(lines: Tuple[str, ...]) -> Tuple[float, float]:
+    """Width and height of the label box at font size 1."""
+    cap = _text_extent("A")[1]
+    return (max(_text_extent(s)[0] for s in lines) + 2 * _LABEL_PAD,
+            len(lines) * cap + (len(lines) - 1) * _LABEL_GAP + 2 * _LABEL_PAD)
+
+
+def area_label_layout(index: int, area: NoteArea, size: Tuple[int, int]) -> Optional[AreaLabel]:
+    """
+    The label sized and wrapped to sit inside the area: normal note size where there is room, smaller (on up to four
+    lines) in a small area, and only "A1" when the full text would be too small to read. None for an empty area.
+    """
+    parts = tuple((op, tuple((float(x), float(y)) for x, y in poly)) for op, poly in area.parts)
+    return _area_label_layout(area_label(index, area), parts, (int(size[0]), int(size[1])))
+
+
+@lru_cache(maxsize=256)         # the editor asks on every repaint
+def _area_label_layout(label: str, parts: tuple, size: Tuple[int, int]) -> Optional[AreaLabel]:
+    W, H = size
+    l, t, r, b = NoteArea(list(parts)).bbox()
+    l, t, r, b = max(0.0, l) * W, max(0.0, t) * H, min(1.0, r) * W, min(1.0, b) * H     # the part on the sheet
+    if r <= l or b <= t:
+        return None
+    # the area on a small grid of its own, as a running sum: "is this rectangle all inside?" is then one lookup
+    k = 256.0 / max(r - l, b - t)
+    m = Image.new("L", (max(1, round((r - l) * k)), max(1, round((b - t) * k))), 0)
+    d = ImageDraw.Draw(m)
+    for op, poly in parts:
+        if len(poly) >= 3:
+            d.polygon([((x * W - l) * k, (y * H - t) * k) for x, y in poly], fill=1 if op == "add" else 0)
+    grid = np.asarray(m, dtype=np.int64)
+    if not grid.any():
+        return None
+    gh, gw = grid.shape
+    total = np.zeros((gh + 1, gw + 1), np.int64)
+    total[1:, 1:] = grid.cumsum(0).cumsum(1)
+
+    def spots(lines, px):
+        """Top-left grid cells (ys, xs) where the label plus its margin is completely inside the area."""
+        bw, bh = _label_box(lines)
+        cw = max(1, math.ceil((bw + 2 * _LABEL_MARGIN) * px * k))
+        ch = max(1, math.ceil((bh + 2 * _LABEL_MARGIN) * px * k))
+        if cw > gw or ch > gh:
+            return np.empty(0, int), np.empty(0, int)
+        inside = total[ch:, cw:] - total[:-ch, cw:] - total[ch:, :-cw] + total[:-ch, :-cw]
+        return np.nonzero(inside == cw * ch)
+
+    full = max(12, int(round(NOTE_FONT * max(W, H))))
+    least = min(full, max(6, int(round(AREA_LABEL_MIN * max(W, H)))))
+
+    def largest(lines):
+        """Biggest font size that fits, 0 if none does."""
+        lo, hi = least - 1, full
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            lo, hi = (mid, hi) if len(spots(lines, mid)[0]) else (lo, mid - 1)
+        return lo if lo >= least else 0
+
+    words = label.split()
+    short = (words[0],)
+    wraps = [(label,)]
+    if len(words) == 4:         # A1 OUT OF BOUNDS
+        a, w1, w2, w3 = words
+        wraps += [(f"{a} {w1} {w2}", w3), (a, f"{w1} {w2}", w3), (a, w1, w2, w3)]
+    lines = max(wraps, key=largest)     # the first (fewest lines) wins a tie
+    px = largest(lines)
+    if not px:
+        lines = short
+        px = largest(lines)
+
+    bw, bh = (v * (px or least) for v in _label_box(lines))
+    if px:
+        ys, xs = spots(lines, px)
+        if px == full:          # room to spare: out of the way, at the top left
+            i = 0
+        else:
+            i = int(np.argmin((ys - ys.mean()) ** 2 + (xs - xs.mean()) ** 2))
+        x, y = l + xs[i] / k + _LABEL_MARGIN * px, t + ys[i] / k + _LABEL_MARGIN * px
+    else:                       # a sliver: the smallest readable "A1", centred on it
+        px = least
+        ys, xs = np.nonzero(grid)
+        i = int(np.argmin((ys - ys.mean()) ** 2 + (xs - xs.mean()) ** 2))
+        x = min(max(0.0, l + (xs[i] + 0.5) / k - bw / 2), max(0.0, W - bw))
+        y = min(max(0.0, t + (ys[i] + 0.5) / k - bh / 2), max(0.0, H - bh))
+    cap = _text_extent("A")[1]
+    baselines = tuple(y + (_LABEL_PAD + cap + n * (cap + _LABEL_GAP)) * px for n in range(len(lines)))
+    return AreaLabel(tuple(lines), px, (x, y, x + bw, y + bh), baselines, px / full)
+
+
 def wrap_note(text: str) -> List[str]:
     lines: List[str] = []
     for para in (text or "").strip().splitlines():
@@ -363,7 +475,7 @@ def draw_marks(guide: Image.Image, notes: Optional[TemplateNotes]) -> Image.Imag
 
 
 def _draw_areas(out: Image.Image, notes: TemplateNotes, edge: int) -> Image.Image:
-    """Every area outlined in its colour (out of bounds also lightly hatched) and labelled A1, A2, ..."""
+    """Every area outlined in its colour (out of bounds also lightly hatched) and labelled A1, A2, ... inside it."""
     from PIL import ImageChops, ImageFilter
 
     W, H = out.size
@@ -383,19 +495,17 @@ def _draw_areas(out: Image.Image, notes: TemplateNotes, edge: int) -> Image.Imag
         ring = ImageChops.subtract(m.filter(ImageFilter.MaxFilter(k)), m.filter(ImageFilter.MinFilter(k)))
         out.paste(colour, (0, 0), ring)
     d = ImageDraw.Draw(out)
-    px = max(12, int(round(NOTE_FONT * max(W, H))))
-    f = _font(px)
     for i, a in enumerate(notes.areas):
-        l, t, r, b = a.bbox()
-        if r <= l:
+        lab = area_label_layout(i, a, (W, H))
+        if lab is None:
             continue
         colour = AREA_KINDS.get(a.kind, AREA_KINDS["note"])[0]
-        label = area_label(i, a)
-        x, y = l * W + edge * 2, t * H + edge * 2
-        bl, bt, br, bb = d.textbbox((x, y), label, font=f)
-        d.rectangle([bl - edge * 2, bt - edge * 2, br + edge * 2, bb + edge * 2], fill=colour,
-                    outline=(0, 0, 0), width=edge)
-        d.text((x, y), label, font=f, fill=(0, 0, 0))
+        l, t, r, b = lab.box
+        d.rectangle([round(l), round(t), round(r), round(b)], fill=colour, outline=(0, 0, 0),
+                    width=max(1, round(edge * lab.scale)))
+        f = _font(lab.px)
+        for line, y in zip(lab.lines, lab.baselines):
+            d.text(((l + r) / 2, y), line, font=f, fill=(0, 0, 0), anchor="ms")
     return out
 
 

@@ -620,6 +620,34 @@ class AreaEditWorker(QThread):
             self.error.emit(str(e))
 
 
+class StickerWorker(QThread):
+    """Background worker for AI stickers: transparent stickers for the selected areas, cut into separate pieces."""
+
+    finished = Signal(object, str)  # (list of src.core.stickers.Sticker, status note)
+    error = Signal(str)
+
+    def __init__(self, ai_engine: AIEngine, livery: Image.Image, mask: Image.Image, notes: str,
+                 references: Optional[List[Tuple[Image.Image, str]]] = None,
+                 template: Optional[Image.Image] = None):
+        super().__init__()
+        self.ai_engine = ai_engine
+        self.livery = livery
+        self.mask = mask
+        self.notes = notes
+        self.references = list(references or [])
+        self.template = template
+
+    def run(self):
+        try:
+            from src.core import stickers
+
+            sheet = self.ai_engine.generate_stickers(self.livery, self.mask, self.notes, references=self.references,
+                                                     template=self.template)
+            self.finished.emit(stickers.split(sheet, np.asarray(self.mask)), "")
+        except Exception as e:
+            self.error.emit(str(e))
+
+
 class InstallWorker(QThread):
     """Background worker for livery processing, DDS compression, and AMS2 install."""
 
@@ -854,6 +882,17 @@ class MainWindow(QMainWindow):
         action_open_livery.setToolTip("Load an existing livery from AMS2 Overrides or disk to edit and refine")
         action_open_livery.triggered.connect(self._open_load_livery_dialog)
         file_menu.addAction(action_open_livery)
+        file_menu.addSeparator()
+
+        # Paint Editor projects: all layers in one .ams2paint file. Window shortcuts, so they work on every tab.
+        for text, key, slot in (("Open &Project...", "Ctrl+O", lambda: self._open_project()),
+                                ("&Save Project", "Ctrl+S", lambda: self._save_project()),
+                                ("Save Project &As...", "Ctrl+Shift+S", lambda: self._save_project(save_as=True))):
+            act = QAction(text, self)
+            act.setShortcut(QKeySequence(key))
+            act.triggered.connect(lambda _=False, s=slot: s())
+            file_menu.addAction(act)
+        file_menu.addSeparator()
 
         action_pack = QAction("&Copy Prompt + Images for Other AI...", self)
         action_pack.setShortcut("Ctrl+Shift+C")
@@ -865,7 +904,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(action_import_ext)
         file_menu.addSeparator()
 
-        action_settings = QAction("&Settings / API Key...", self)
+        action_settings = QAction("Settings / API &Key...", self)
         action_settings.triggered.connect(self._open_settings)
         file_menu.addAction(action_settings)
 
@@ -1008,11 +1047,13 @@ class MainWindow(QMainWindow):
         self.paint_editor.useCurrentVersionRequested.connect(lambda: self._sync_editor(force=True))
         self.paint_editor.guide_provider = lambda: self.wireframe_panel.get_wireframe()
         self.paint_editor.aiEditRequested.connect(self._on_editor_ai_edit)
+        self.paint_editor.aiStickersRequested.connect(self._on_editor_ai_stickers)
         self.paint_editor.set_ai_edit_available(True)
         self.tabs.addTab(self.paint_editor, "2 · Paint Editor")
         self._editor_menu_actions = [self.menuBar().insertMenu(self._help_menu.menuAction(), m)
                                      for m in self.paint_editor.menus()]
         self._applying_edit = False
+        self._opening_project = False
 
         # ---------------------------------------------------------------- tab 3: Wheels
         self.wheels_panel = WheelsPanel(
@@ -1273,7 +1314,8 @@ class MainWindow(QMainWindow):
         for act in self._editor_menu_actions:
             act.setVisible(on_paint)
         if on_paint:
-            self._sync_editor()
+            if not self._opening_project:
+                self._sync_editor()
         elif index == 2:
             self.wheels_panel.refresh_palette()
         elif widget is self._gear_tab:
@@ -1304,7 +1346,7 @@ class MainWindow(QMainWindow):
             return
         if pe.has_content() and not force and pe.source_key in ("blank", "project") and pe.is_dirty():
             return  # the user is painting something of their own - don't replace it
-        if pe.is_dirty():
+        if pe.is_dirty() and (pe.has_unsaved_changes() or not force):
             current = pe.source_key.label if isinstance(pe.source_key, LiveryRevision) else "your canvas"
             res = QMessageBox.question(
                 self, "Unapplied paint edits",
@@ -1322,6 +1364,31 @@ class MainWindow(QMainWindow):
                       "dock) to see and select its panels.")
         else:
             pe._flash(f"Editing {rev.label}. Press W and click panels to paint inside them.")
+
+    def _open_project(self, path: str = "") -> None:
+        """File > Open Project: a saved .ams2paint file, with all its layers, in the Paint Editor."""
+        pe = self.paint_editor
+        path = path or pe.ask_project_path()
+        if not path:
+            return
+        self._opening_project = True     # don't load the current version first, only to replace it
+        try:
+            self.tabs.setCurrentWidget(pe)
+            pe._open_project(path)
+        finally:
+            self._opening_project = False
+        if not pe.has_content():         # it couldn't be opened: what the tab shows otherwise
+            self._sync_editor()
+
+    def _save_project(self, save_as: bool = False) -> None:
+        """File > Save Project / Save Project As: what is open in the Paint Editor (shown first, so it's clear what)."""
+        pe = self.paint_editor
+        self.tabs.setCurrentWidget(pe)
+        if pe.has_content():
+            pe._save_project(save_as)
+        else:
+            QMessageBox.information(self, "Save Project", "There's nothing to save yet - generate, open or paint a "
+                                                          "livery first.")
 
     def _on_editor_applied(self, img: Image.Image) -> None:
         pe = self.paint_editor
@@ -1784,6 +1851,7 @@ class MainWindow(QMainWindow):
         current_car = self.deployment_panel.get_car_folder()
         dialog = LoadLiveryDialog(initial_car=current_car, parent=self)
         dialog.liverySelected.connect(self._on_existing_livery_loaded)
+        dialog.projectSelected.connect(self._open_project)
         dialog.exec()
 
     def _on_existing_livery_loaded(
@@ -2046,8 +2114,14 @@ class MainWindow(QMainWindow):
     # ==========================================================================
 
     def _open_paint_editor(self):
-        """The Paint Editor lives in its own tab now; switching to it opens the current version."""
-        self.tabs.setCurrentWidget(self.paint_editor)
+        """The Paint Editor lives in its own tab now. Asked for by name, the current version also replaces an opened
+        project or canvas (just switching to the tab leaves those alone)."""
+        self._opening_project = True
+        try:
+            self.tabs.setCurrentWidget(self.paint_editor)
+        finally:
+            self._opening_project = False
+        self._sync_editor(force=True)
 
     def _open_wheel_editor(self, slot: str):
         img = self.wheels_panel.get_slot_image(slot)
@@ -2458,10 +2532,11 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "Restore Failed", f"Failed to restore backup:\n{e}")
 
     def closeEvent(self, event):
-        if self.paint_editor.is_dirty():
+        if self.paint_editor.has_unsaved_changes():
             res = QMessageBox.question(
-                self, "Unapplied paint edits",
-                "The Paint Editor has edits that haven't been applied to a version. Quit and discard them?",
+                self, "Unsaved paint edits",
+                "The Paint Editor has edits that haven't been saved. Quit and discard them?\n\n"
+                "To keep them, cancel and use File > Save Project (Ctrl+S).",
                 QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.Cancel,
             )
@@ -2506,12 +2581,31 @@ class MainWindow(QMainWindow):
         self._editor_ai_worker.error.connect(self._on_editor_ai_error)
         self._editor_ai_worker.start()
 
+    def _on_editor_ai_stickers(self, base: Image.Image, mask, notes: str, references=None) -> None:
+        """Paint Editor AI Edit > Stickers: transparent stickers for the selected areas, each added as its own layer."""
+        if not self.ai_engine.is_configured():
+            self.paint_editor.ai_edit_failed("no Gemini API key - add it in Settings.")
+            return
+        mask_img = Image.fromarray(np.where(np.asarray(mask) > 0, 255, 0).astype(np.uint8), "L")
+        self.status_bar.show_busy("Paint Editor: making transparent stickers for the selection...")
+        self._editor_ai_worker = StickerWorker(self.ai_engine, base, mask_img, notes, references=references,
+                                               template=self.wireframe_panel.get_wireframe())
+        self._editor_ai_worker.finished.connect(self._on_editor_stickers_done)
+        self._editor_ai_worker.error.connect(self._on_editor_ai_error)
+        self._editor_ai_worker.start()
+
+    def _on_editor_stickers_done(self, stickers: list, note: str) -> None:
+        n = len(stickers)
+        self.status_bar.show_info(f"Paint Editor: {n} sticker{'s' if n != 1 else ''} added" if n else
+                                  "Paint Editor: the AI made no stickers")
+        self.paint_editor.ai_stickers_finished(stickers, note)
+
     def _on_editor_ai_done(self, img: Image.Image, note: str) -> None:
         self.status_bar.show_info("Paint Editor: AI edit added as a new layer")
         self.paint_editor.ai_edit_finished(img, note)
 
     def _on_editor_ai_error(self, message: str) -> None:
-        self.status_bar.show_error(f"Paint Editor AI edit failed: {message}")
+        self.status_bar.show_error(f"Paint Editor AI failed: {message}")
         self.paint_editor.ai_edit_failed(message)
 
     def _set_busy(self, is_busy: bool, message: str = ""):

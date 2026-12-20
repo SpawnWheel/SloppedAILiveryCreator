@@ -1276,6 +1276,153 @@ class AIEngine:
         self.last_area_scale = scale
         return out
 
+    # ------------------------------------------------------------------
+    # Stickers (transparent PNG)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def build_sticker_system_instruction() -> str:
+        return (
+            "You are a professional race livery designer for the sim racing game Automobilista 2. You design vinyl "
+            "stickers - sponsor logos, race numbers, names, graphics - that go on top of a car that is already "
+            "painted. You return a transparent PNG that contains only the new stickers.\n\n"
+            "ONLY NEW STICKERS: everything that is not a new sticker is fully transparent. The paint, stripes, "
+            "colour areas, logos and numbers you see in the pictures are already on the car: never redraw or copy "
+            "any of them, not even the parts next to or behind a sticker. No background, box or panel shape behind a "
+            "sticker unless the request asks for one.\n\n"
+            "STICKERS: crisp, clean edges and solid colours that read well on the paint they sit on (add an outline "
+            "if the paint is close in colour). No shadow on the car, no peeling corners, no mock-up. Real brand "
+            "logos look like the real thing. Text is spelled exactly as asked, never mirrored, and reads upright on "
+            "the car part it sits on.\n\n"
+            + FLAT_COLOUR_RULES
+        )
+
+    @staticmethod
+    def _pad_to_ratio(img: Image.Image, ratio_name: Optional[str] = None
+                      ) -> Tuple[Image.Image, str, Tuple[int, int]]:
+        """(img centred on a canvas of a supported aspect ratio, the ratio's name, offset of img on it). Padded like
+        template_fit.prepare_for_ai, so a sheet and its layout map get the same framing."""
+        w, h = img.size
+        name = ratio_name or template_fit.closest_ratio(w, h)
+        r = template_fit.SUPPORTED_RATIOS[name]
+        if abs(w / h - r) < 1e-3:
+            return img, name, (0, 0)
+        pw, ph = (w, int(round(w / r))) if w / h > r else (int(round(h * r)), h)
+        out = Image.new(img.mode, (pw, ph), 0)
+        off = ((pw - w) // 2, (ph - h) // 2)
+        out.paste(img, off)
+        return out, name, off
+
+    def generate_stickers(
+        self,
+        livery: Image.Image,
+        area_mask: Image.Image,
+        notes: str,
+        references: Optional[List[Tuple[Image.Image, str]]] = None,
+        template: Optional[Image.Image] = None,
+        model_name: Optional[str] = None,
+    ) -> Image.Image:
+        """
+        Designs stickers for the selected areas and returns them on a transparent sheet of the livery's size (RGBA),
+        in place. src/core/stickers.py cuts that sheet into separate stickers.
+        area_mask: white = where the stickers go. template: the car's UV template, used to tell which way is up.
+
+        This is a normal image request with background="transparent", not a mask edit: a mask edit ignores the
+        transparent setting and returns the opaque picture (checked live 18 Dec 2026). It may answer in 4K, so
+        areas spread over the whole sheet come back sharp.
+        """
+        from src.core import stickers as st
+
+        if not self.is_configured():
+            raise ValueError("Gemini API key is not configured. Please enter it in Settings.")
+        models = [m for m in self._models_to_try(model_name) if m in INTERACTIONS_AI_MODELS]
+        if not models:
+            raise RuntimeError("Transparent stickers need Nano Banana 3 (gemini-nano-banana-3). Pick it in Settings.")
+
+        base = livery.convert("RGBA")
+        W, H = base.size
+        rgb = Image.new("RGB", base.size, (0, 0, 0))
+        rgb.paste(base, mask=base.getchannel("A"))
+
+        mask = area_mask.convert("L")
+        if mask.size != (W, H):
+            mask = mask.resize((W, H), Image.Resampling.NEAREST)
+        mask = mask.point(lambda v: 255 if v > 127 else 0)
+        box, _ = self.area_edit_box(mask, (W, H), self.UPLOAD_MAX, self.MASK_EDIT_MIN)
+
+        def frame(img: Image.Image) -> Image.Image:
+            """The part being worked on, padded to a ratio the model supports, at upload size."""
+            p = self._pad_to_ratio(img.crop(box))[0]
+            if max(p.size) > self.UPLOAD_MAX:
+                p = p.copy()
+                p.thumbnail((self.UPLOAD_MAX, self.UPLOAD_MAX), Image.Resampling.LANCZOS)
+            return p
+
+        padded, aspect, off = self._pad_to_ratio(rgb.crop(box))
+        full = padded.size                      # size of the answer before the padding is cut off
+        guide, n_areas = self.mask_area_guide(rgb, np.asarray(mask))
+        contents: list = [frame(rgb), frame(guide)]
+        n_img = 2
+        lines = [
+            "TASK: design stickers for this car. Image 1 is part of the car's flat livery texture sheet, as it is "
+            "painted now.",
+            f"Image 2 is the same picture with the {'areas' if n_areas > 1 else 'area'} for the stickers "
+            f"outlined{' and numbered' if n_areas > 1 else ''} in magenta. Every sticker lies completely inside "
+            "an outlined area, with a small margin to the outline, and makes good use of its space (lettering "
+            "runs along a long, narrow area). The magenta marks are guides only - never draw them.",
+        ]
+        hints = st.up_hints(template, np.asarray(mask))
+        if hints:
+            lines.append("Which way is up (unless the request says otherwise): " + " ".join(hints))
+        if box != (0, 0, W, H):
+            contents.append(self._image_block(self.area_context_overview(rgb, box), self.CONTEXT_MAX))
+            n_img += 1
+            lines.append(
+                f"Image {n_img} is the WHOLE livery scaled down, the cyan frame shows where Image 1 sits on it. "
+                "Only for context: when the request refers to something on the car (\"in the same font as the "
+                "driver name\"), find it here and match it.")
+        refs = [(r, (label or "").strip()) for r, label in (references or []) if r is not None]
+        if refs:
+            first = n_img + 1
+            for r, _label in refs:
+                contents.append(self._image_block(r, self.REFERENCE_MAX))
+                n_img += 1
+            lines.append(
+                "REFERENCE IMAGES from the user: "
+                + ", ".join(f"reference {i + 1} = Image {first + i}" + (f" ({lb})" if lb else "")
+                            for i, (_r, lb) in enumerate(refs))
+                + ". Use them for whatever the request asks (a logo to reproduce exactly, a font, a style), without "
+                "their background, lighting or reflections.")
+        lines += [
+            "",
+            "STICKERS TO MAKE:",
+            notes.strip() if notes and notes.strip() else "A fitting set of motorsport sponsor stickers.",
+            "",
+            "Return a transparent PNG with exactly the framing of Image 1: my app lays it on top of Image 1 without "
+            "moving it. It holds ONLY the new stickers - none of the car's paint, stripes, existing logos or numbers, "
+            "and no panel shapes. All the rest is fully transparent.",
+        ]
+        contents.append("\n".join(lines))
+
+        long_side = max(full)
+        sizes = ("1K", "2K") if long_side <= 1024 else ("2K",) if long_side <= 2048 else ("4K", "2K")
+        print(f"[AIEngine] stickers: {n_areas} area(s), crop {box}, {aspect}")
+        img = self._run_image_request(
+            contents, self.build_sticker_system_instruction(), long_side, model_name, sizes=sizes, label="stickers",
+            aspect_ratio=aspect, postprocess=lambda im: im.convert("RGBA"), background="transparent", models=models)
+        if st.clear_share(img) < 0.02:
+            raise RuntimeError("the AI sent a picture without a transparent background. Please try again.")
+        if img.size != full:
+            img = img.resize(full, Image.Resampling.LANCZOS)
+        bw, bh = box[2] - box[0], box[3] - box[1]
+        img = img.crop((off[0], off[1], off[0] + bw, off[1] + bh))
+        img, copied = st.drop_copied(img, rgb.crop(box))
+        if copied > 0:
+            print(f"[AIEngine] stickers: removed livery paint the model copied ({copied:.0%} of what it drew)")
+        sheet = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        sheet.paste(img, box[:2])
+        return sheet
+
     @staticmethod
     def refine_mock_livery(
         current_livery: Image.Image,

@@ -11,6 +11,7 @@ All coordinates are texture ("document") pixels.
 from __future__ import annotations
 
 import json
+import os
 import uuid
 import zipfile
 from dataclasses import dataclass
@@ -455,6 +456,17 @@ class ProjectData:
 
 
 def save_project(path, data: ProjectData) -> None:
+    """Writes the project next to `path` first, so a failed save never damages the file that was there."""
+    tmp = f"{path}.tmp"
+    try:
+        _write_project(tmp, data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _write_project(path, data: ProjectData) -> None:
     manifest = {"version": 1, "width": data.width, "height": data.height, "layers": [], "meta": data.meta or {}}
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
         for i, layer in enumerate(data.layers):
