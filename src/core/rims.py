@@ -23,6 +23,8 @@ from PIL import Image
 
 DEFAULT_SPIN = 25           # degrees; stock rims measure 20 (Ginetta G40, Viper) to 40 (Revuelto)
 SPIN_RANGE = (5, 60)
+# without FILL_OUTLIERS, warpPolar leaves old memory in the pixels that have no source (outside the circle / sheet)
+_POLAR = cv2.INTER_LINEAR | cv2.WARP_FILL_OUTLIERS
 _HIGHLIGHT = 0.6            # how far a highlight twice as bright as the paint goes towards white
 _DARK = 0.08                # darker than this share of the paint = background / hole, not rim
 _GRAIN = 0.1                # brightness differences up to this are paint grain, not detail: they'd speckle white paint
@@ -129,7 +131,7 @@ def find_face(img: Image.Image) -> RimFace:
     # the lip runs outwards until the circle meets the black gaps between the sheet's parts
     edge = min(cx, cy, w - 1 - cx, h - 1 - cy)
     lum = _luma(a[..., :3])
-    polar = cv2.warpPolar(lum, (int(edge) + 1, 720), (cx, cy), int(edge) + 1, cv2.INTER_LINEAR)
+    polar = cv2.warpPolar(lum, (int(edge) + 1, 720), (cx, cy), int(edge) + 1, _POLAR)
     dark = (polar < _DARK * _paint_level(lum, a[..., 3])).mean(axis=0)
     r_out = edge
     start = int(r + 0.02 * min(h, w))
@@ -297,13 +299,13 @@ def _spin(pm: np.ndarray, face: RimFace, degrees: float) -> Tuple[np.ndarray, np
     """Turns a premultiplied picture. Returns (turned picture, average per radius over a full turn)."""
     h, w = pm.shape[:2]
     rn = int(np.ceil(face.r_out)) + 8
-    polar = cv2.warpPolar(pm, (rn, _ANGLES), (face.cx, face.cy), rn, cv2.INTER_LINEAR)
+    polar = cv2.warpPolar(pm, (rn, _ANGLES), (face.cx, face.cy), rn, _POLAR)
     t = np.arange(_ANGLES)
     k = max(1.0, degrees / 360 * _ANGLES)
     kernel = np.clip(k / 2 + 0.5 - np.minimum(t, _ANGLES - t), 0, 1)
     spectrum = np.fft.rfft(polar, axis=0) * np.fft.rfft(kernel / kernel.sum())[:, None, None]
     turned = np.fft.irfft(spectrum, n=_ANGLES, axis=0).astype(np.float32)
-    back = cv2.warpPolar(turned, (w, h), (face.cx, face.cy), rn, cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    back = cv2.warpPolar(turned, (w, h), (face.cx, face.cy), rn, _POLAR | cv2.WARP_INVERSE_MAP)
     return back, polar.mean(axis=0)
 
 
