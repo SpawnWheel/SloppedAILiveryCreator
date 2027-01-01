@@ -63,12 +63,14 @@ PREVIEW_DDS_FORMAT = "BC3_UNORM"  # DXT5: keeps the transparent background (DXT1
 #   BODY          - 4096 x 4096, DXT5 with MIPs (alpha channel = paint fx)
 #   WHEELDIFF     - rim_diff      - Wheel rim texture            - 1024 x 1024, DXT1 with MIPs
 #   WHEELBLURDIFF - rim_blur_diff - Wheel rim (spinning) texture - 1024 x 1024, DXT5 with MIPs
+#   TIREDIFF      - tire_diff     - Tyre sidewall branding       - 1024 x 1024, DXT1 with MIPs (292 of 307 cars)
 TEXTURE_SPECS = {
     "BODY": {"file": "body", "size": 4096, "format": "BC3_UNORM", "label": "Body Livery"},
     "WHEELDIFF": {"file": "wheel_diff", "size": 1024, "format": "BC1_UNORM", "label": "Wheel Rim"},
     "WHEELBLURDIFF": {"file": "wheel_blur_diff", "size": 1024, "format": "BC3_UNORM", "label": "Wheel Rim (Blur / Spinning)"},
+    "TIREDIFF": {"file": "tire_diff", "size": 1024, "format": "BC1_UNORM", "label": "Tyre (Sidewall)"},
 }
-WHEEL_TEXTURE_NAMES = ["WHEELDIFF", "WHEELBLURDIFF"]
+WHEEL_TEXTURE_NAMES = ["WHEELDIFF", "WHEELBLURDIFF", "TIREDIFF"]
 
 # Body finish maps (chrome / sticker / matte areas - see src/core/finish_maps.py). Written only when a livery uses
 # chrome. Kept out of TEXTURE_SPECS on purpose: they are generated from the Paint Editor's layer finishes, never

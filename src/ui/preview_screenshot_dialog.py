@@ -8,6 +8,9 @@ Reference (per car, remembered): a preview of the same car to copy, e.g. a 3D-re
 "Match reference framing" puts the car into the reference's car box, the ghost shows the reference see-through
 over the result, and "Redraw like reference" asks Nano Banana 3 to draw the screenshot's livery in the reference's
 pose (one request, see preview_builder.restage_like_reference).
+
+With a reference (and an API key) it is one step: opening a screenshot starts that redraw at once, and the cut-out is
+only made when asked for ("Cut out instead"). Without a reference, drawing a box round the car cuts it out.
 """
 
 from pathlib import Path
@@ -434,6 +437,8 @@ class PreviewFromScreenshotDialog(QDialog):
         self._worker: Optional[AnalyseWorker] = None
         self.result_image: Optional[Image.Image] = None
         self._box = None
+        self._hints: Optional[pb.AIHints] = None   # the AI cut-out of this screenshot (reused: no second request)
+        self._redrawn = False                      # the result shows the AI redraw, not the cut-out
         self._recompose_timer = QTimer(self, singleShot=True, interval=90)
         self._recompose_timer.timeout.connect(self._recompose)
         self._build_ui()
@@ -452,13 +457,12 @@ class PreviewFromScreenshotDialog(QDialog):
         top.addWidget(self.btn_open)
         self.chk_ai = QCheckBox("Use AI (Gemini) to find the car")
         self.chk_ai.setChecked(bool(config.api_key) and bool(config.get("preview_use_ai", True)))
-        self.chk_ai.toggled.connect(lambda on: config.set("preview_use_ai", bool(on)))
+        self.chk_ai.toggled.connect(lambda on: (config.set("preview_use_ai", bool(on)), self._update_mode()))
         self.chk_ai.setToolTip("Uses your Gemini API key: finds the car, its outline, wheels and facing.\n"
                                "Without it the cut-out is done locally - draw a box around the car to help it.")
         top.addWidget(self.chk_ai)
         self.btn_reanalyse = QPushButton("↻ Redo AI cut-out")
-        self.btn_reanalyse.setToolTip("Asks Gemini again (one request) - use it when the green-screen came back poor.")
-        self.btn_reanalyse.clicked.connect(lambda: self._analyse(fresh=True, box_hint=self._box))
+        self.btn_reanalyse.clicked.connect(self._cut_out)
         top.addWidget(self.btn_reanalyse)
         self.btn_prompt = QPushButton("✎ AI prompt...")
         self.btn_prompt.setToolTip("See / edit the instruction sent to Gemini with your screenshot.")
@@ -521,12 +525,9 @@ class PreviewFromScreenshotDialog(QDialog):
 
         mid = QHBoxLayout()
         left = QVBoxLayout()
-        hint = QLabel("<b>Screenshot</b> &nbsp;<span style='color:#8c96a5'>"
-                      "Drag a box around the car - the AI cuts it out (one request) and everything outside "
-                      "the box is dropped. Redraw the box any time to trim again, no new request "
-                      "(Esc cancels).</span>")
-        hint.setWordWrap(True)
-        left.addWidget(hint)
+        self.lbl_hint = QLabel()
+        self.lbl_hint.setWordWrap(True)
+        left.addWidget(self.lbl_hint)
         self.shot_view = ScreenshotView()
         self.shot_view.boxDrawn.connect(self._on_box_drawn)
         left.addWidget(self.shot_view, 1)
@@ -610,8 +611,34 @@ class PreviewFromScreenshotDialog(QDialog):
         for w in (self.sld_rot, self.sld_scale, self.sld_x, self.sld_y, self.sld_soft, self.chk_mirror, self.chk_fill,
                   self.btn_reset, self.btn_save, self.btn_use):
             w.setEnabled(on)
-        self.btn_reanalyse.setEnabled(self._src is not None and self._box is not None)
         self._update_restage_enabled()
+        self._update_mode()
+
+    def _one_step(self) -> bool:
+        """A reference to copy and a key to ask with: a screenshot goes straight to the redraw."""
+        return self._reference is not None and bool(config.api_key)
+
+    def _update_mode(self):
+        """The hint above the screenshot and the cut-out button, for with / without a reference."""
+        one = self._one_step()
+        self.lbl_hint.setText("<b>Screenshot</b> &nbsp;<span style='color:#8c96a5'>" + (
+            "Open one and the AI draws the preview straight away, like the reference (one request). Want the exact "
+            "game picture instead? Click 'Cut out instead' - a box around the car is optional."
+            if one else
+            "Drag a box around the car - the AI cuts it out (one request) and everything outside the box is dropped. "
+            "Redraw the box any time to trim again, no new request (Esc cancels).") + "</span>")
+        instead = one and (self._redrawn or self._hints is None)
+        self.btn_reanalyse.setText("✂ Cut out instead" if instead else "↻ Redo AI cut-out")
+        self.btn_reanalyse.setToolTip(
+            "Uses the car exactly as it looks in the screenshot, without its background, instead of the AI redraw.\n"
+            + ("Already made for this screenshot - no new request." if self._hints is not None else "One request.")
+            if instead else
+            "Asks Gemini again (one request) - use it when the green-screen came back poor.")
+        boxless = one and self.chk_ai.isChecked()
+        self.btn_reanalyse.setEnabled(self._src is not None and not self._busy() and (self._box is not None or boxless))
+
+    def _cut_out(self):
+        self._analyse(fresh=not (self._one_step() and self._redrawn), box_hint=self._box)
 
     def _busy(self) -> bool:
         return any(w is not None and w.isRunning() for w in (self._worker, self._restage_worker))
@@ -621,6 +648,10 @@ class PreviewFromScreenshotDialog(QDialog):
         self.btn_restage.setEnabled(ok)
         if not config.api_key:
             self.btn_restage.setToolTip("Needs your Gemini API key (Settings).")
+
+    def _on_idle(self):
+        self._update_restage_enabled()
+        self._update_mode()
 
     # reference --------------------------------------------------------------------------------
     def _saved_references(self) -> dict:
@@ -686,6 +717,9 @@ class PreviewFromScreenshotDialog(QDialog):
             w.setEnabled(self._reference is not None)
         self.chk_match.setEnabled(self._ref_box is not None)
         self._update_restage_enabled()
+        self._update_mode()
+        if remember and self._one_step() and self._src is not None and not self._busy():
+            self.lbl_status.setText("Click 'Redraw like reference' to use it on this screenshot.")
         self._update_ghost()
         self._schedule()
 
@@ -700,18 +734,20 @@ class PreviewFromScreenshotDialog(QDialog):
         self._set_controls_enabled(False)
         self.btn_open.setEnabled(False)
         self.btn_restage.setEnabled(False)
+        self.btn_reanalyse.setEnabled(False)
         self.lbl_status.setText("Redrawing like the reference...")
         self._restage_worker = RestageWorker(self._src, self._reference, self._sheet, parent=self)
         self._restage_worker.progress.connect(self.lbl_status.setText)
         self._restage_worker.done.connect(self._on_restaged)
         self._restage_worker.failed.connect(self._on_restage_failed)
-        self._restage_worker.finished.connect(self._update_restage_enabled)
+        self._restage_worker.finished.connect(self._on_idle)
         self._restage_worker.start()
 
     def _on_restaged(self, car: Image.Image, info: str):
         src, analysis = pb.analysis_from_render(car)
         self._compose_src = src
         self._analysis = analysis
+        self._redrawn = True
         self.shot_view.set_analysis(None)
         self._reset_sliders()
         self.chk_fill.blockSignals(True)
@@ -720,7 +756,7 @@ class PreviewFromScreenshotDialog(QDialog):
         self.btn_open.setEnabled(True)
         self._set_controls_enabled(True)
         self.lbl_info.setText(f"AI redraw like the reference: {info}.\nCheck the logos and lettering against your "
-                              "livery - draw a box on the screenshot to go back to the plain cut-out.")
+                              "livery - 'Cut out instead' uses the game's own picture.")
         self.lbl_status.setText("Done - compare with the ghost, fine-tune if needed.")
         self._recompose()
 
@@ -758,6 +794,9 @@ class PreviewFromScreenshotDialog(QDialog):
             self.load_screenshot(Path(path))
 
     def load_screenshot(self, path: Path):
+        if self._busy():            # its answer would land on the new screenshot
+            self.lbl_status.setText("Still working on the last one - open this one when it's done.")
+            return
         try:
             img = load_any_image(path).convert("RGB")
         except Exception as e:
@@ -772,10 +811,14 @@ class PreviewFromScreenshotDialog(QDialog):
         self.result_view.set_image(None)
         self._reset_sliders()
         self._box = None
-        self._analysis = None
+        self._hints = None
+        self._redrawn = False
+        self.result_image = None
         self.lbl_info.setText("")
         self.lbl_status.setText("Draw a box around the car to cut it out.")
         self._set_controls_enabled(False)
+        if self._one_step():
+            self._restage()
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
@@ -792,11 +835,11 @@ class PreviewFromScreenshotDialog(QDialog):
     def _analyse(self, fresh: bool, box_hint=None):
         if self._src is None or self._busy():
             return
-        if box_hint is None:
+        if box_hint is None and not (self._one_step() and self.chk_ai.isChecked()):
             self.lbl_status.setText("Draw a box around the car first.")
             return
         # the AI green-screen of this screenshot is reused when only the box changes (no new request)
-        hints = None if fresh or self._analysis is None else self._analysis.ai
+        hints = None if fresh else self._hints
         self._set_controls_enabled(False)
         self.btn_open.setEnabled(False)
         self.btn_reanalyse.setEnabled(False)
@@ -805,7 +848,7 @@ class PreviewFromScreenshotDialog(QDialog):
         self._worker.progress.connect(self.lbl_status.setText)
         self._worker.done.connect(self._on_analysis)
         self._worker.failed.connect(self._on_failed)
-        self._worker.finished.connect(self._update_restage_enabled)
+        self._worker.finished.connect(self._on_idle)
         self._worker.start()
 
     def _edit_prompt(self):
@@ -832,12 +875,20 @@ class PreviewFromScreenshotDialog(QDialog):
     def _on_box_drawn(self, box):
         # First box on a screenshot -> one AI request (whole screenshot green-screened). Redrawing the box
         # only re-trims that result: anything outside the box is dropped. No extra request.
+        # With a reference the result is the redraw: a box alone never sends anything, the button does.
         self._box = box
         self.shot_view.set_box(box)
+        if self._one_step() and self._hints is None and self.chk_ai.isChecked():
+            self._update_mode()
+            if not self._busy():
+                self.lbl_status.setText("Box set - click 'Cut out instead' to use it.")
+            return
         self._analyse(fresh=False, box_hint=box)
 
     def _on_analysis(self, analysis: "pb.CarAnalysis"):
         self._analysis = analysis
+        self._hints = analysis.ai if analysis.ai is not None and analysis.ai.matte is not None else None
+        self._redrawn = False
         self._compose_src = self._src
         if analysis.closed_cockpit is not None:
             self.chk_fill.blockSignals(True)
@@ -856,7 +907,7 @@ class PreviewFromScreenshotDialog(QDialog):
 
     def _on_failed(self, msg: str):
         self.btn_open.setEnabled(True)
-        self.btn_reanalyse.setEnabled(self._src is not None)
+        self._set_controls_enabled(self._analysis is not None)
         self.lbl_status.setText("Failed.")
         QMessageBox.warning(self, "Couldn't build the preview",
                             f"{msg}\n\nTry drawing a box around the car on the screenshot.")

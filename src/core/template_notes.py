@@ -474,9 +474,30 @@ def draw_marks(guide: Image.Image, notes: Optional[TemplateNotes]) -> Image.Imag
     return out
 
 
+def _outline_ring(m: Image.Image, edge: int) -> Tuple[Image.Image, Tuple[int, int]]:
+    """
+    A band `edge` px either side of the outline of mask `m`, and where it goes on the sheet. Only the area's own box
+    is worked on: filtering the whole 4096 x 6144 sheet took about 30 s per area and froze the app.
+    """
+    l, t, r, b = m.getbbox()
+    pad = 2 * edge
+    box = (max(0, l - pad), max(0, t - pad), min(m.width, r + pad), min(m.height, b + pad))
+    part, k = m.crop(box), 2 * edge + 1
+    try:
+        import cv2
+
+        a, kernel = np.asarray(part), np.ones((k, k), np.uint8)
+        ring = Image.fromarray(cv2.subtract(cv2.dilate(a, kernel), cv2.erode(a, kernel)))
+    except ImportError:
+        from PIL import ImageChops, ImageFilter
+
+        ring = ImageChops.subtract(part.filter(ImageFilter.MaxFilter(k)), part.filter(ImageFilter.MinFilter(k)))
+    return ring, box[:2]
+
+
 def _draw_areas(out: Image.Image, notes: TemplateNotes, edge: int) -> Image.Image:
     """Every area outlined in its colour (out of bounds also lightly hatched) and labelled A1, A2, ... inside it."""
-    from PIL import ImageChops, ImageFilter
+    from PIL import ImageChops
 
     W, H = out.size
     for a in notes.areas:
@@ -491,9 +512,8 @@ def _draw_areas(out: Image.Image, notes: TemplateNotes, edge: int) -> Image.Imag
             for x0 in range(-H, W, step):
                 hd.line([(x0, H), (x0 + H, 0)], fill=110, width=max(1, edge // 2))
             out.paste(colour, (0, 0), ImageChops.multiply(hatch, m))
-        k = 2 * edge + 1
-        ring = ImageChops.subtract(m.filter(ImageFilter.MaxFilter(k)), m.filter(ImageFilter.MinFilter(k)))
-        out.paste(colour, (0, 0), ring)
+        ring, at = _outline_ring(m, edge)
+        out.paste(colour, at, ring)
     d = ImageDraw.Draw(out)
     for i, a in enumerate(notes.areas):
         lab = area_label_layout(i, a, (W, H))

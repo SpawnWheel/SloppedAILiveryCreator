@@ -14,6 +14,7 @@ from PIL import Image
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor
+import shiboken6
 from PySide6.QtWidgets import QApplication
 
 from src.core.ai_engine import AIEngine
@@ -238,6 +239,12 @@ class TestUIWidgets(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication(sys.argv)
 
+    def tearDown(self):
+        # widgets left to Python's garbage collector can crash PySide when Python exits, after every test passed
+        for w in QApplication.topLevelWidgets():
+            if shiboken6.isValid(w):
+                shiboken6.delete(w)
+
     def test_annotation_canvas_tools(self):
         """Tests drawing tools and composite image export on AnnotationCanvas."""
         canvas = AnnotationCanvas()
@@ -313,6 +320,27 @@ class TestUIWidgets(unittest.TestCase):
         self.assertEqual(panel.current_rev_idx, 1)
         panel._on_commit_clicked()
         self.assertTrue(panel.revisions[1].committed)
+
+    def test_generate_again_keeps_earlier_versions(self):
+        """A second Generate adds a new design instead of wiping the history; it starts its own line (root)."""
+        panel = PreviewPanel()
+        loaded = Image.new("RGBA", (64, 64), (200, 50, 50, 255))
+        panel.set_generated_image(loaded, is_refinement=False)
+        refined = Image.new("RGBA", (64, 64), (50, 200, 50, 255))
+        panel.set_generated_image(refined, is_refinement=True, notes="green")
+        fresh = Image.new("RGBA", (64, 64), (50, 50, 200, 255))
+        panel.set_generated_image(fresh, is_refinement=False)
+
+        self.assertEqual(len(panel.revisions), 3)
+        self.assertEqual(panel.current_rev_idx, 2)
+        self.assertEqual(panel.revisions[2].label, "v3 (New design)")
+        self.assertIs(panel.revisions[0].image, loaded)  # v1 is still there
+        # the refinement continues v1's line, the new design is its own root
+        self.assertIs(panel.revisions[1].root, loaded)
+        self.assertIs(panel.revisions[2].root, fresh)
+        # a hand-painted edit of the new design continues the new design's line
+        panel.add_revision(Image.new("RGBA", (64, 64)), label="v4 (Hand-painted)")
+        self.assertIs(panel.current_revision().root, fresh)
 
     def test_actions_panel_quick_install(self):
         """Tests ActionsPanel quick install button and signal."""

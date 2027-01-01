@@ -294,9 +294,10 @@ class TestWheelsPanel(unittest.TestCase):
         self.assertEqual(panel.get_extra_textures(), {})
         panel._set_tint_color(QColor(200, 0, 0))
         panel._apply_tint()
-        extras = panel.get_extra_textures()
-        self.assertIn("WHEELDIFF", extras)
-        self.assertNotIn("WHEELBLURDIFF", extras)
+        # the spinning rim comes along by itself, or the car would show its stock rim at speed
+        self.assertEqual(set(panel.get_extra_textures()), {"WHEELDIFF", "WHEELBLURDIFF"})
+        panel._clear("WHEELBLURDIFF")
+        self.assertEqual(set(panel.get_extra_textures()), {"WHEELDIFF"})
 
 
 if __name__ == "__main__":

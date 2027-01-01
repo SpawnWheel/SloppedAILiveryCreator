@@ -474,7 +474,8 @@ class EditorCanvas(QWidget):
         active._apply_common(p)
         if self._float is not None:
             p.drawImage(0, 0, self._float["hole"])
-            self._clip_to_selection(p)
+            if not is_sticker(active):          # paint stays inside its panels, a sticker goes anywhere
+                self._clip_to_selection(p)
             o = self._float["origin"]
             p.drawImage(QPointF(o.x() + self._raster_move_offset.x(), o.y() + self._raster_move_offset.y()),
                         self._float["img"])
@@ -1821,7 +1822,9 @@ class EditorCanvas(QWidget):
             fl = self._float
             self._float = None
             if isinstance(layer, RasterLayer) and (off.x() or off.y()):
-                if fl is not None:
+                if fl is not None and is_sticker(layer):
+                    self._lift_float(layer, fl, off)
+                elif fl is not None:
                     self._commit_float_move(layer, fl, off)
                 else:
                     full = QRect(0, 0, self.doc.width, self.doc.height)
@@ -1839,6 +1842,34 @@ class EditorCanvas(QWidget):
             before = self._xform_before
             self._xform_before = None
             self.doc.commit_transform(layer, before, after)
+
+    def _lift_float(self, layer: RasterLayer, fl: dict, off: QPointF) -> None:
+        """Box / lasso + drag on a sticker layer: what was selected becomes its own sticker, free to move, scale and
+        turn, and never cut off at the selection. One undo step."""
+        from src.ui.editor.layers import ImageLayer, clone_layer
+
+        alpha = qimage_to_numpy_rgba(fl["img"])[..., 3]
+        ys, xs = np.nonzero(alpha > 8)
+        if not len(xs):
+            self.statusMessage.emit(f"Nothing of '{layer.name}' is in the selection.")
+            return
+        x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        piece = ImageLayer(f"{layer.name} (piece)", fl["img"].copy(x0, y0, x1 - x0, y1 - y0))
+        o = fl["origin"]
+        piece.x = o.x() + round(off.x()) + (x0 + x1) / 2.0
+        piece.y = o.y() + round(off.y()) + (y0 + y1) / 2.0
+        piece.finish, piece.opacity, piece.blend = layer.finish, layer.opacity, layer.blend
+        rest = layer
+        if not fl.get("copy"):
+            rest = clone_layer(layer)
+            rest.name = layer.name
+            rest.image = fl["hole"]
+        order = []
+        for l in self.doc.layers:
+            order += [rest, piece] if l is layer else [l]
+        self.doc.rearrange(order, {}, piece, "Move sticker")
+        self.doc.set_selection(None, "", record=False)      # it marked the old place
+        self.statusMessage.emit("The selected sticker is now its own layer: drag it, or use its handles to scale and turn.")
 
     def _commit_float_move(self, layer: RasterLayer, fl: dict, off: QPointF) -> None:
         """Selected pixels moved by `off`, but kept inside the selection (they move *within* the panels)."""

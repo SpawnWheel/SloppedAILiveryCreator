@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 
 from PIL import Image
+import shiboken6
 from PySide6.QtWidgets import QApplication
 
 from src.core.ai_engine import AIEngine
@@ -83,6 +84,12 @@ class TestPromptPackUI(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication(sys.argv)
 
+    def tearDown(self):
+        # widgets left to Python's garbage collector can crash PySide when Python exits, after every test passed
+        for w in QApplication.topLevelWidgets():
+            if shiboken6.isValid(w):
+                shiboken6.delete(w)
+
     def test_clipboard_and_dialog(self):
         from src.ui.prompt_pack_dialog import PromptPackDialog, copy_pack_to_clipboard
         tmp = Path(tempfile.mkdtemp())
@@ -99,6 +106,7 @@ class TestPromptPackUI(unittest.TestCase):
             self.assertEqual(dlg.image_list.count(), 2)
             dlg.close()
         finally:
+            QApplication.clipboard().clear()    # data left on the offscreen clipboard crashes Python on exit
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_preview_button(self):

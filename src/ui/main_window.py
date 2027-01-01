@@ -11,7 +11,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageFilter
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -35,12 +35,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.ai_costs import costs
 from src.core.ai_engine import AIEngine
 from src.core.config import config
 from src.core.exporter import LiveryExporter
 from src.core.image_processor import ImageProcessor
 from src.core.installer import LiveryInstaller
 from src.core.livery_edit import LoadedLivery, opaque_body
+from src.core.livery_layers import LAYERED_FINISHES, LiveryLayers
 from src.core.xml_manager import XMLManager
 from src.ui.actions_panel import ActionsPanel, BackupRestoreDialog
 from src.ui.deployment_panel import DeploymentPanel
@@ -228,8 +230,11 @@ class GenerationWorker(QThread):
         prompt: str = "",
         system_instruction: Optional[str] = None,
         target_resolution: int = 4096,
+        layer_finish: str = "",
     ):
         super().__init__()
+        self.layer_finish = layer_finish                 # Chrome / Metallic / Matte: ask for paint + stickers
+        self.layers: Optional[LiveryLayers] = None       # ... and this is what came back
         self.ai_engine = ai_engine
         self.wireframe = wireframe
         self.references = references
@@ -238,8 +243,25 @@ class GenerationWorker(QThread):
         self.target_resolution = target_resolution
         self.interaction_id: Optional[str] = None  # Nano Banana 3 request that made the result
 
+    def _run_layers(self):
+        from src.core import livery_layers as ll
+
+        layers = self.ai_engine.generate_livery_layers(
+            wireframe=self.wireframe, references=self.references, finish=self.layer_finish, prompt=self.prompt,
+            system_instruction=self.system_instruction, target_resolution=self.target_resolution)
+        self.interaction_id = self.ai_engine.last_interaction_id
+        layers, report = fit_layers_to_template(layers, self.wireframe)
+        # The paid logo refit works on a flat picture and would merge the layers: only check, for free
+        notes = [ll.split_note(layers)[1], ll.zone_warning(layers.stickers, out_of_bounds_masks(
+            self.wireframe, layers.paint.size))]
+        self.layers = layers
+        self.finished.emit(layers.composite(), "; ".join(x for x in [report] + notes if x))
+
     def run(self):
         try:
+            if self.layer_finish:
+                self._run_layers()
+                return
             img = self.ai_engine.generate_livery(
                 wireframe=self.wireframe,
                 references=self.references,
@@ -483,6 +505,43 @@ def fit_to_template(img: Image.Image, wireframe: Optional[Image.Image],
         return ImageProcessor.resize_keep_colour(img, target), ""
 
 
+def fit_layers_to_template(layers: LiveryLayers, wireframe: Optional[Image.Image],
+                           previous: Optional[Image.Image] = None):
+    """fit_to_template() for paint + stickers: the paint is lined up with the template, the stickers move along."""
+    from src.core.livery_layers import warp_stickers
+    from src.core.template_fit import FitReport, lock_to_template, sheet_size
+
+    paint, stickers = layers.paint, layers.stickers
+    target = sheet_size(wireframe.size) if wireframe is not None else (previous.size if previous else paint.size)
+    report = FitReport()
+    if config.get("lock_to_template", True) and (wireframe is not None or previous is not None):
+        try:
+            paint, report = lock_to_template(paint, wireframe, previous=previous,
+                                             do_clip=config.get("clip_to_islands", True), do_clean_edges=False)
+            if stickers is not None:
+                stickers = warp_stickers(stickers, report.warp)
+        except Exception as e:  # never lose a paid-for generation over post-processing
+            print(f"[TemplateFit] skipped: {e}")
+            paint, stickers, report = layers.paint, layers.stickers, FitReport()
+    paint = ImageProcessor.resize_keep_colour(paint, target)
+    if stickers is not None and stickers.size != target:
+        stickers = stickers.resize(target, Image.Resampling.LANCZOS)
+    return LiveryLayers(paint, stickers, layers.finish), report.summary()
+
+
+def out_of_bounds_masks(wireframe: Optional[Image.Image], size: Tuple[int, int]) -> list:
+    """The Template Notes out-of-bounds areas as masks (none when the Template Notes tick box is off)."""
+    if wireframe is None or not config.get("out_of_bounds_cleanup", False):
+        return []
+    try:
+        from src.core import template_notes as tn
+
+        return [tn.area_mask(a, size) for a in tn.load_notes(wireframe).areas_of("out")]
+    except Exception as e:
+        print(f"[OutOfBounds] check skipped: {e}")
+        return []
+
+
 def pad_for_game(img: Image.Image, template: Optional[Image.Image]) -> Image.Image:
     """
     Edge padding for the installed texture only: spreads each panel's edge colours ~18 px (on 4K) into the empty
@@ -539,8 +598,11 @@ class RefinementWorker(QThread):
         iteration: int = 2,
         target_resolution: int = 4096,
         previous_interaction_id: Optional[str] = None,
+        layer_finish: str = "",
     ):
         super().__init__()
+        self.layer_finish = layer_finish                 # the version has paint + stickers: get both back
+        self.layers: Optional[LiveryLayers] = None
         self.ai_engine = ai_engine
         self.previous_interaction_id = previous_interaction_id
         self.interaction_id: Optional[str] = None  # Nano Banana 3 request that made the result
@@ -565,8 +627,16 @@ class RefinementWorker(QThread):
                     finish=self.finish,
                     target_resolution=self.target_resolution,
                     previous_interaction_id=self.previous_interaction_id,
+                    **({"layer_finish": self.layer_finish} if self.layer_finish else {}),
                 )
                 self.interaction_id = self.ai_engine.last_interaction_id
+                if self.layer_finish:
+                    from src.core.livery_layers import split_note
+
+                    self.layers, report = fit_layers_to_template(img, self.wireframe, previous=self.current_livery)
+                    note = split_note(self.layers)[1]
+                    self.finished.emit(self.layers.composite(), f"{report}; {note}" if report else note)
+                    return
             else:
                 img = self.ai_engine.refine_mock_livery(
                     current_livery=self.current_livery,
@@ -738,8 +808,10 @@ class ExportWorker(QThread):
         edge_template: Optional[Image.Image] = None,
         finish_job: Optional[dict] = None,
         gear_textures: Optional[Dict[str, Image.Image]] = None,
+        export_kwargs: Optional[dict] = None,
     ):
         super().__init__()
+        self.export_kwargs = export_kwargs or {}  # raw_textures / body_alpha of a stock livery
         self.gear_textures = gear_textures or {}
         self.edge_template = edge_template
         self.finish_job = finish_job
@@ -760,6 +832,7 @@ class ExportWorker(QThread):
                                                                 self.finish_job)
             if self.finish_job is not None:
                 self.finish_type = "__preserve__"
+                self.export_kwargs.pop("body_alpha", None)
             out_path = LiveryExporter.export_to_zip(
                 car_folder_name=self.car_folder,
                 livery_id=self.livery_id,
@@ -773,6 +846,7 @@ class ExportWorker(QThread):
                 extra_textures=self.extra_textures,
                 finish_textures=finish_textures or None,
                 gear_textures=self.gear_textures,
+                **self.export_kwargs,
             )
             self.success.emit(out_path)
         except Exception as e:
@@ -1161,6 +1235,16 @@ class MainWindow(QMainWindow):
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self._on_tab_changed(0)
 
+        # Menu bar, top right: what the AI requests cost since the app was opened (visible from every tab)
+        self.lbl_ai_cost = QLabel()
+        self.lbl_ai_cost.setStyleSheet("font-size: 12px; padding: 2px 12px;")
+        self.menuBar().setCornerWidget(self.lbl_ai_cost, Qt.Corner.TopRightCorner)
+        self._cost_timer = QTimer(self)
+        self._cost_timer.setInterval(1000)
+        self._cost_timer.timeout.connect(self._refresh_ai_cost)
+        self._cost_timer.start()
+        self._refresh_ai_cost()
+
         # Bottom Custom Status Bar
         self.status_bar = CustomStatusBar(self)
         main_layout.addWidget(self.status_bar)
@@ -1171,6 +1255,16 @@ class MainWindow(QMainWindow):
         self.gear_panel.set_profile(self.deployment_panel.profile)
         self.deployment_panel.configChanged.connect(self._update_gear_target)
         self._update_gear_target()
+
+    def _refresh_ai_cost(self) -> None:
+        text = costs.summary()
+        if text != self.lbl_ai_cost.text():
+            self.lbl_ai_cost.setText(text)
+            self.lbl_ai_cost.setToolTip(costs.details())
+            self.lbl_ai_cost.adjustSize()
+            bar = self.menuBar()                        # the corner only makes room again when it is set anew
+            bar.setCornerWidget(self.lbl_ai_cost, Qt.Corner.TopRightCorner)
+            self.lbl_ai_cost.show()
 
     def _build_car_chip(self) -> QWidget:
         """
@@ -1593,7 +1687,10 @@ class MainWindow(QMainWindow):
                 return
 
         active_model = config.get("ai_model", DEFAULT_AI_MODEL)
-        self._set_busy(True, f"Generating 4K Livery Texture with {active_model}...")
+        finish = self.reference_panel.get_paint_finish()
+        layer_finish = finish if finish in LAYERED_FINISHES else ""
+        what = f"{finish} Livery (paint + stickers)" if layer_finish else "Livery Texture"
+        self._set_busy(True, f"Generating 4K {what} with {active_model}...")
 
         self._gen_worker = GenerationWorker(
             ai_engine=self.ai_engine,
@@ -1602,9 +1699,10 @@ class MainWindow(QMainWindow):
             prompt=effective_user_prompt,
             system_instruction=effective_sys_instruction,
             target_resolution=4096,
+            layer_finish=layer_finish,
         )
         self._gen_worker.finished.connect(
-            lambda img, rep, w=self._gen_worker: self._on_generation_finished(img, rep, w.interaction_id))
+            lambda img, rep, w=self._gen_worker: self._on_generation_finished(img, rep, w.interaction_id, w.layers))
         self._gen_worker.error.connect(self._on_generation_error)
         self._gen_worker.progress.connect(self.status_bar.show_busy)
         self._gen_worker.start()
@@ -1682,9 +1780,77 @@ class MainWindow(QMainWindow):
         if dialog is not None:
             dialog.accept()
 
-    def _on_generation_finished(self, image: Image.Image, report: str = "", interaction_id: Optional[str] = None):
+    @staticmethod
+    def _layers_project(layers: LiveryLayers):
+        """Paint + stickers as Paint Editor layers: the paint carries the finish, the stickers stay normal gloss."""
+        from src.ui.editor.layers import ImageLayer, ProjectData, RasterLayer, new_image
+        from src.ui.qt_image import pil_to_qimage
+
+        w, h = layers.paint.size
+        base = RasterLayer("Base Livery", pil_to_qimage(layers.paint))
+        base.finish = layers.finish
+        out = [base, RasterLayer("Paint 1", new_image(w, h))]
+        if layers.stickers is not None:
+            from src.core.livery_layers import separate
+
+            parts, pieces = separate(layers.stickers)
+            if parts is not None:
+                sheet = RasterLayer("Gloss parts (AI)", pil_to_qimage(parts))
+                sheet.finish = "Sticker"
+                out.append(sheet)
+            for i, st in enumerate(pieces, 1):         # one layer per logo: move / scale each with V
+                logo = ImageLayer(f"Sticker {i}", pil_to_qimage(st.image))
+                logo.x, logo.y = st.x, st.y
+                logo.sx = logo.sy = st.scale
+                out.append(logo)
+        return ProjectData(w, h, out)
+
+    @staticmethod
+    def _version_layers(rev: Optional[LiveryRevision]) -> Optional[LiveryLayers]:
+        """The version's paint and stickers, when its base paint has a finish and it has stickers on top. Else None."""
+        if rev is None or rev.project is None:
+            return None
+        from src.ui.editor.layers import composite, is_sticker
+        from src.ui.qt_image import qimage_to_pil
+
+        pr = rev.project
+        shown = [x for x in pr.layers if x.visible]
+        paint, stickers = [x for x in shown if not is_sticker(x)], [x for x in shown if is_sticker(x)]
+        if not paint or not stickers or paint[0].finish not in LAYERED_FINISHES:
+            return None
+        return LiveryLayers(qimage_to_pil(composite(paint, pr.width, pr.height)).convert("RGBA"),
+                            qimage_to_pil(composite(stickers, pr.width, pr.height)).convert("RGBA"), paint[0].finish)
+
+    def _match_base_livery(self, layers: Optional[LiveryLayers]) -> str:
+        """Picks the car's base livery that shows the finish; back to the earlier one for a gloss design. -> note"""
+        from src.core.livery_layers import pick_base_livery
+
+        dp = self.deployment_panel
+        now = dp.get_base_livery()
+        if layers is None:
+            before, ours = getattr(self, "_auto_base", ("", ""))
+            if ours and now == ours:
+                dp.set_base_livery(before)
+                self._auto_base = ("", "")
+                return f"base livery back to '{before}'"
+            return ""
+        bases = list(dp.profile.base_liveries) if dp.profile else []
+        base = pick_base_livery(layers.finish, bases, layers.paint)
+        if base is None:
+            return f"pick a {layers.finish} Base Livery in Install & Export - no fitting one found for this car"
+        if base != now:
+            before = getattr(self, "_auto_base", ("", ""))
+            self._auto_base = (before[0] if before[1] == now and before[0] else now, base)
+            dp.set_base_livery(base)
+        return f"base livery '{base}'"
+
+    def _on_generation_finished(self, image: Image.Image, report: str = "", interaction_id: Optional[str] = None,
+                                layers: Optional[LiveryLayers] = None):
         self._set_busy(False)
-        self.preview_panel.set_generated_image(image, is_refinement=False, interaction_id=interaction_id)
+        base_note = self._match_base_livery(layers)
+        report = "; ".join(x for x in (report, base_note) if x)
+        self.preview_panel.set_generated_image(image, is_refinement=False, interaction_id=interaction_id,
+                                               project=self._layers_project(layers) if layers is not None else None)
         self.wheels_panel.refresh_palette()
         self.gear_panel.refresh_palette()
         w, h = image.size
@@ -1763,8 +1929,8 @@ class MainWindow(QMainWindow):
                 self.ai_engine, curr_livery, canvas.get_area_mask(), canvas.get_area_guide(), n, notes,
                 previous_interaction_id=rev.interaction_id if rev is not None else None, references=references)
             self._area_worker.finished.connect(
-                lambda img, rep, n=notes, w=self._area_worker: self._on_refinement_finished(img, n, rep,
-                                                                                           w.interaction_id))
+                lambda img, rep, n=notes, w=self._area_worker, old=self._version_layers(rev):
+                self._on_area_edit_finished(img, n, rep, w, old))
             self._area_worker.error.connect(self._on_refinement_error)
             self._area_worker.start()
             return
@@ -1772,6 +1938,7 @@ class MainWindow(QMainWindow):
         self._set_busy(True, f"Refining Livery with {active_model}...")
 
         iteration = len(self.preview_panel.revisions) + 1
+        version_layers = self._version_layers(rev)
         self._refine_worker = RefinementWorker(
             ai_engine=self.ai_engine,
             current_livery=curr_livery,
@@ -1783,17 +1950,34 @@ class MainWindow(QMainWindow):
             iteration=iteration,
             target_resolution=4096,
             previous_interaction_id=rev.interaction_id if rev is not None else None,
+            layer_finish=version_layers.finish if version_layers is not None else "",
         )
         self._refine_worker.finished.connect(
             lambda img, rep, n=notes, w=self._refine_worker: self._on_refinement_finished(img, n, rep,
-                                                                                         w.interaction_id))
+                                                                                         w.interaction_id, w.layers))
         self._refine_worker.error.connect(self._on_refinement_error)
         self._refine_worker.start()
 
+    def _on_area_edit_finished(self, image: Image.Image, notes: str, report: str, worker: AreaEditWorker,
+                               old: Optional[LiveryLayers]):
+        """An area edit comes back flat: on a version with paint + stickers, put the change in the right layer."""
+        layers = None
+        if old is not None:
+            from src.core.livery_layers import merge_area_edit
+
+            try:
+                layers = merge_area_edit(old, image, worker.mask)
+                image = layers.composite()
+            except Exception as e:  # never lose a paid-for edit
+                print(f"[Layers] area edit kept flat: {e}")
+                report += "; layers merged into one picture"
+        self._on_refinement_finished(image, notes, report, worker.interaction_id, layers)
+
     def _on_refinement_finished(self, image: Image.Image, notes: str, report: str = "",
-                                interaction_id: Optional[str] = None):
+                                interaction_id: Optional[str] = None, layers: Optional[LiveryLayers] = None):
         self._set_busy(False)
-        self.preview_panel.set_generated_image(image, is_refinement=True, notes=notes, interaction_id=interaction_id)
+        self.preview_panel.set_generated_image(image, is_refinement=True, notes=notes, interaction_id=interaction_id,
+                                               project=self._layers_project(layers) if layers is not None else None)
         rev_count = len(self.preview_panel.revisions)
         extra = f" — {report}" if report else ""
         self.status_bar.show_info(f"Livery refined (Revision {rev_count}){extra}")
@@ -1909,7 +2093,10 @@ class MainWindow(QMainWindow):
         self.deployment_panel.check_id_collision()
         self._refresh_install_summary()
         wheel_note = " (incl. custom rims)" if extras else ""
-        if self._loaded_livery is not None:
+        if self._loaded_livery is not None and self._loaded_livery.stock:
+            self.status_bar.show_info(f"Opened the stock livery '{meta.get('name') or team_name}'{wheel_note}. Edit it, "
+                                      f"then Install puts it in slot #{livery_id} as your own livery.")
+        elif self._loaded_livery is not None:
             self.status_bar.show_info(
                 f"Loaded '{team_name}'{wheel_note}. Change anything (preview, rims, paint) and Install - only the "
                 "files you changed are rewritten."
@@ -2101,7 +2288,7 @@ class MainWindow(QMainWindow):
             car=car,
             livery_id=livery_id,
             body=texture,
-            body_root=self.preview_panel.revisions[0].image,
+            body_root=self.preview_panel.current_revision().root,
             preview=self.preview_panel.get_custom_preview_image(),
             wheels=self.wheels_panel.get_extra_textures(),
             gloss_changed=self._gloss_changed_since_load,
@@ -2324,15 +2511,15 @@ class MainWindow(QMainWindow):
         msg = f"Livery successfully installed to:\n{target_dir}\n\n"
         report = getattr(self.sender(), "report", None) or {}
         names = {"BODY": "body", "PREVIEW": "preview", "WHEELDIFF": "rim", "WHEELBLURDIFF": "blur rim",
-                 "SPEC": "spec map", "FRESNEL": "chrome map"}
+                 "TIREDIFF": "tyre", "SPEC": "spec map", "FRESNEL": "chrome map"}
         if report.get("kept"):
             msg += "Rewritten: " + (", ".join(names.get(n, n) for n in report.get("built", [])) or "nothing") + "\n"
             msg += "Kept as-is: " + ", ".join(names.get(n, n) for n in report["kept"]) + "\n"
             if report.get("removed"):
                 msg += "Removed (back to base livery): " + ", ".join(names.get(n, n) for n in report["removed"]) + "\n"
             msg += "\n"
-        elif any(target_dir.glob("wheel_*.dds")):
-            msg += "Custom wheel rims installed too.\n\n"
+        elif any(target_dir.glob("wheel_*.dds")) or (target_dir / "tire_diff.dds").exists():
+            msg += "Custom wheels / tyres installed too.\n\n"
         if "FRESNEL" in report.get("built", []):
             msg += "Chrome maps written (body_spec.dds + body_fresnel.dds).\n\n"
         gear_report = getattr(self.sender(), "gear_report", None) or {}
@@ -2460,7 +2647,9 @@ class MainWindow(QMainWindow):
         finish = self.preview_panel.get_finish()
         custom_preview = self.preview_panel.get_custom_preview_image()
 
-        finish_job = self._finish_job()
+        plan = self._existing_livery_plan() if self._loaded_livery is not None and self._loaded_livery.stock else None
+        export_kwargs = {k: v for k, v in (plan or {}).get("kwargs", {}).items() if k in ("raw_textures", "body_alpha")}
+        finish_job = self._finish_job(plan)
         if finish_job is False:
             return
         default_zip_name = f"{slugify(team_name)}_{car_folder}_{livery_id}_livery.zip"
@@ -2486,6 +2675,7 @@ class MainWindow(QMainWindow):
             edge_template=self.wireframe_panel.get_wireframe(),
             finish_job=finish_job,
             gear_textures=self.gear_panel.gear_to_install("", 0)[0],
+            export_kwargs=export_kwargs,
         )
         self._export_worker.success.connect(self._on_export_success)
         self._export_worker.error.connect(self._on_export_error)

@@ -43,6 +43,10 @@ class LiveryRevision:
         # Nano Banana 3 interaction that produced this version: the next AI refinement continues that conversation
         # (previous_interaction_id) instead of starting from scratch. None for hand-painted / loaded / older models.
         self.interaction_id: Optional[str] = None
+        # The image this version's line of work started from: itself for a fresh AI design, a loaded livery or the
+        # first version; inherited for refinements / hand-painted versions. The install plan uses it to tell a
+        # livery opened from AMS2 (keep its gloss / chrome mask) from a new design generated later.
+        self.root: Image.Image = image
 
 
 class PreviewPanel(QGroupBox):
@@ -493,19 +497,25 @@ class PreviewPanel(QGroupBox):
     # Revision & Iteration Management
     # ==========================================================================
 
-    def reset_revisions(self, initial_image: Image.Image, label: str = "v1 (Initial)"):
+    def reset_revisions(self, initial_image: Image.Image, label: str = "v1 (Initial)", project=None):
         """Resets the revision stack with a new initial base livery."""
         self.revisions = [LiveryRevision(initial_image, label=label)]
+        self.revisions[0].project = project
         self.current_rev_idx = 0
         self.canvas.clear_annotations()
         self._update_revision_ui()
 
-    def add_revision(self, new_image: Image.Image, notes: str = "", label: str = "", project=None):
-        """Adds a new livery version (AI refinement or hand-painted) to the history stack."""
+    def add_revision(self, new_image: Image.Image, notes: str = "", label: str = "", project=None,
+                     new_design: bool = False):
+        """Adds a new livery version to the history stack. new_design: a fresh AI generation that doesn't continue
+        the current version (it starts its own line, see LiveryRevision.root)."""
         rev_num = len(self.revisions) + 1
         rev_label = label or f"v{rev_num}"
         rev = LiveryRevision(new_image, notes=notes, label=rev_label)
         rev.project = project
+        current = self.current_revision()
+        if current is not None and not new_design:
+            rev.root = current.root  # a refinement / hand-painted edit continues the version it was made from
         self.revisions.append(rev)
         self.current_rev_idx = len(self.revisions) - 1
         self.canvas.clear_annotations()
@@ -604,13 +614,16 @@ class PreviewPanel(QGroupBox):
         self.canvas.set_wireframe(wf)
 
     def set_generated_image(self, image: Image.Image, is_refinement: bool = False, notes: str = "",
-                            interaction_id: Optional[str] = None):
-        """Called when AI generation completes. interaction_id: the Nano Banana 3 request that made it, so the next
+                            interaction_id: Optional[str] = None, project=None):
+        """Called when AI generation completes. project: its paint and stickers as layers (ProjectData). interaction_id: the Nano Banana 3 request that made it, so the next
         refinement of this version can continue that conversation."""
         if is_refinement and self.revisions:
-            self.add_revision(image, notes=notes)
+            self.add_revision(image, notes=notes, project=project)
+        elif self.revisions:  # another Generate: a new design, earlier versions stay in the history (◀ Prev)
+            self.add_revision(image, label=f"v{len(self.revisions) + 1} (New design)", new_design=True,
+                              project=project)
         else:
-            self.reset_revisions(image, label="v1 (Initial)")
+            self.reset_revisions(image, label="v1 (Initial)", project=project)
         self.revisions[self.current_rev_idx].interaction_id = interaction_id
 
     def get_generated_image(self) -> Optional[Image.Image]:

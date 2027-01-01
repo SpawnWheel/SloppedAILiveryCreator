@@ -11,6 +11,9 @@ time `LoadedLivery.plan()` compares the current state with it and decides, per f
 and, when the body itself changed, keeps the original paint-fx mask (BODY alpha) instead of stamping one
 flat gloss level over it - unless the user picked a Gloss level after loading.
 
+A stock AMS2 livery (src/core/stock_liveries.py) is opened the same way but is never "in place": it isn't installed yet,
+so every file is built and any slot it goes to is asked about like a new livery's.
+
 So "change only the preview", "only recolour the rims" or "add a sponsor decal" touch only what changed.
 """
 
@@ -19,7 +22,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from PIL import Image
 
-ASSET_LABELS = {"BODY": "body", "PREVIEW": "preview", "WHEELDIFF": "rim", "WHEELBLURDIFF": "blur rim"}
+ASSET_LABELS = {"BODY": "body", "PREVIEW": "preview", "WHEELDIFF": "rim", "WHEELBLURDIFF": "blur rim", "TIREDIFF": "tyre"}
 
 
 def fingerprint(img: Optional[Image.Image]) -> Optional[str]:
@@ -81,14 +84,20 @@ class LoadedLivery:
         wheels: Optional[Dict[str, Image.Image]] = None,
         stamps: Optional[Dict[str, Tuple]] = None,
         body_mask: Optional[Image.Image] = None,
+        stock: bool = False,
+        raw_textures: Optional[Dict[str, bytes]] = None,
     ):
         """
+        stock      one of the game's own liveries, livery_id is its stock ID (not an installed slot)
+        raw_textures  {TEXTURE name: DDS bytes} the stock livery needs besides body and wheels (spec map, banner, ...)
         body       the body as shown / edited (opaque - see opaque_body)
         body_mask  the body as installed: its alpha is the paint-fx mask (matte / gloss / chrome areas).
                    Defaults to `body`.
         """
         self.car = car
         self.livery_id = int(livery_id)
+        self.stock = bool(stock)
+        self.raw_textures = dict(raw_textures or {})
         self.paths = {k.upper(): v for k, v in (paths or {}).items() if v}
         self.body = body
         self.body_mask = body_mask if body_mask is not None else body
@@ -108,7 +117,8 @@ class LoadedLivery:
         if not src:
             return None
         return cls(src["car"], src["livery_id"], src.get("paths", {}), body, preview, meta.get("extra_images"),
-                   src.get("stamps"), body_mask=body_mask)
+                   src.get("stamps"), body_mask=body_mask, stock=src.get("stock", False),
+                   raw_textures=src.get("raw_textures"))
 
     def _same(self, name: str, original: Optional[Image.Image], current: Optional[Image.Image]) -> bool:
         if original is None or current is None:
@@ -119,7 +129,7 @@ class LoadedLivery:
         return fingerprint(current) == self._fp.get(name)
 
     def is_same_slot(self, car: str, livery_id: int) -> bool:
-        return (car or "").lower() == self.car.lower() and int(livery_id) == self.livery_id
+        return not self.stock and (car or "").lower() == self.car.lower() and int(livery_id) == self.livery_id
 
     def plan(
         self,
@@ -137,8 +147,9 @@ class LoadedLivery:
         Returns {"kwargs": extra LiveryInstaller.install_livery kwargs, "summary": one line for the user,
                  "kept": [...], "rebuilt": [...], "removed": [...], "in_place": bool}.
         current_stamp: rel path -> (size, mtime) now; used to check a file is still the one that was loaded.
-        body_root: first version in the history (revisions[0].image) - the current body only "descends" from
-                   the loaded livery if that's still the loaded image (a fresh AI generation replaces it).
+        body_root: the image the current version's line started from (LiveryRevision.root) - the current body
+                   only "descends" from the loaded livery if that's the loaded image (a fresh AI generation starts
+                   its own line, so it doesn't get the loaded livery's gloss / chrome mask).
         """
         kwargs: dict = {}
         kept: List[str] = []
@@ -148,6 +159,12 @@ class LoadedLivery:
 
         if from_loaded and not gloss_changed and (car or "").lower() == self.car.lower():
             kwargs["body_alpha"] = self.body_mask  # keep the original gloss / matte / chrome mask
+        if self.stock:
+            raw = self.raw_textures if from_loaded and (car or "").lower() == self.car.lower() else {}
+            if raw:
+                kwargs["raw_textures"] = dict(raw)
+            # chrome maps left in the slot by another livery don't belong to this one
+            kwargs["remove_textures"] = [n for n in ("SPEC", "FRESNEL") if n not in raw]
 
         def on_disk(name: str) -> bool:
             if name not in self.paths:
@@ -181,6 +198,8 @@ class LoadedLivery:
             if removed:
                 parts.append(f"removing custom {_label(removed)}")
             summary = " - ".join([parts[0], ", ".join(parts[1:])])
+        elif self.stock:
+            summary = f"Installing as a new livery (made from the stock AMS2 livery #{self.livery_id})"
         else:
             summary = (f"Installing as a copy (loaded from {self.car} #{self.livery_id}) - "
                        f"all files are built fresh; the original stays untouched")

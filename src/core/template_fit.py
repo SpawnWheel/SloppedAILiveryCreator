@@ -55,6 +55,7 @@ class FitReport:
     shift_px: Tuple[float, float] = (0.0, 0.0)
     scale: float = 1.0
     notes: list = field(default_factory=list)
+    warp: Optional[np.ndarray] = None   # the move align() made (output px, cv2 inverse map) - None when it left it
 
     def summary(self) -> str:
         parts = []
@@ -640,6 +641,7 @@ def align(output: Image.Image, reference: Image.Image, use_islands: bool = True,
     warped = cv2.warpAffine(arr, full, (W, H), flags=cv2.INTER_LANCZOS4 + cv2.WARP_INVERSE_MAP,
                             borderMode=cv2.BORDER_REPLICATE)
     report.aligned = True
+    report.warp = full
     report.match_after = after
     report.shift_px = (float(-full[0, 2]), float(-full[1, 2]))
     report.scale = float((np.hypot(full[0, 0], full[1, 0]) + np.hypot(full[0, 1], full[1, 1])) / 2)

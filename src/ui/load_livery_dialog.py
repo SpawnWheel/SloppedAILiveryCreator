@@ -1,12 +1,13 @@
 """
-Dialog for loading existing custom liveries from AMS2 Overrides or disk files.
+Dialog for loading existing liveries: installed in AMS2 Overrides, from a file, or the game's own (stock) liveries.
 """
 
+import re
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from PIL import Image
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, QThread, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -30,15 +31,62 @@ from PySide6.QtWidgets import (
 from src.core.dds_converter import DDSConverter
 from src.core.image_io import load_any_image
 from src.core.installer import LiveryInstaller
+from src.core.stock_liveries import StockLivery, stock_library, suggest_slot
 from src.core.xml_manager import XMLManager
 from src.ui.editor.layers import PROJECT_EXT
+from src.ui.qt_image import pil_to_qimage
 from src.utils.constants import SUPPORTED_IMAGE_EXTS
+
+
+THUMB = QSize(240, 90)      # the game's menu pictures are 2048 x 768
+
+
+class StockCarsWorker(QThread):
+    """Finds which cars have stock liveries in the game files (about a second, the first time only)."""
+
+    ready = Signal(object)      # [car folder, ...]
+    error = Signal(str)
+
+    def run(self):
+        try:
+            library = stock_library()
+            cars = []
+            for car in LiveryInstaller.list_car_folders():
+                if self.isInterruptionRequested():
+                    return
+                if library.liveries(car):
+                    cars.append(car)
+            self.ready.emit(cars)
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class StockPicturesWorker(QThread):
+    """Reads one car's menu pictures, one at a time."""
+
+    picture = Signal(str, int, object)      # car, livery ID, QImage
+
+    def __init__(self, car: str, livery_ids: List[int]):
+        super().__init__()
+        self.car, self.livery_ids = car, livery_ids
+
+    def run(self):
+        for lid in self.livery_ids:
+            if self.isInterruptionRequested():
+                return
+            try:
+                img = stock_library().preview(self.car, lid)
+                if img is not None:
+                    img.thumbnail((THUMB.width(), THUMB.height()), Image.Resampling.LANCZOS)
+                    self.picture.emit(self.car, lid, pil_to_qimage(img))
+            except Exception as e:
+                print(f"[LoadLiveryDialog] no picture for {self.car} #{lid}: {e}")
 
 
 class LoadLiveryDialog(QDialog):
     """
-    Modal dialog allowing users to browse and load an existing livery into the studio,
-    either from AMS2 Overrides car XMLs or directly from DDS/PNG/JPG files.
+    Modal dialog allowing users to browse and load an existing livery into the studio, from AMS2 Overrides car
+    XMLs, from DDS/PNG/JPG files, or from the game's own stock liveries.
     """
 
     # (texture, preview, car, id, team_name, meta)
@@ -49,7 +97,7 @@ class LoadLiveryDialog(QDialog):
     def __init__(self, initial_car: str = "", parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.setWindowTitle("Load Existing Livery to Edit")
-        self.resize(600, 450)
+        self.resize(840, 600)
         self.setStyleSheet("background-color: #1e2026; color: #ffffff;")
 
         self.initial_car = initial_car
@@ -58,6 +106,9 @@ class LoadLiveryDialog(QDialog):
         self.selected_car: str = initial_car
         self.selected_id: int = 51
         self.selected_team: str = "Loaded Livery"
+        self._stock_workers: List[QThread] = []
+        self._stock_started = False
+        self._stock_pictures: Dict[Tuple[str, int], QIcon] = {}
 
         self._build_ui()
         self._populate_cars()
@@ -165,6 +216,9 @@ class LoadLiveryDialog(QDialog):
         file_layout.addWidget(self.lbl_file_info, 1)
 
         self.tabs.addTab(tab_file, "From Image / DDS File")
+        self.tab_stock = self._build_stock_tab()
+        self.tabs.addTab(self.tab_stock, "Stock AMS2 livery")
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
         # Dialog Buttons
@@ -198,6 +252,163 @@ class LoadLiveryDialog(QDialog):
         btn_box.addWidget(self.btn_load)
 
         layout.addLayout(btn_box)
+
+    # ------------------------------------------------------------------ stock AMS2 liveries
+
+    def _build_stock_tab(self) -> QWidget:
+        tab = QWidget()
+        col = QVBoxLayout(tab)
+        col.setContentsMargins(10, 10, 10, 10)
+        col.setSpacing(8)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Select Car Model:"))
+        self.combo_stock_cars = QComboBox()
+        self.combo_stock_cars.setStyleSheet(self.combo_cars.styleSheet())
+        self.combo_stock_cars.currentTextChanged.connect(self._on_stock_car_selected)
+        row.addWidget(self.combo_stock_cars, 1)
+        col.addLayout(row)
+
+        self.list_stock = QListWidget()
+        self.list_stock.setViewMode(QListWidget.ViewMode.IconMode)
+        self.list_stock.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.list_stock.setMovement(QListWidget.Movement.Static)
+        self.list_stock.setIconSize(THUMB)
+        self.list_stock.setGridSize(QSize(THUMB.width() + 14, THUMB.height() + 40))
+        self.list_stock.setWordWrap(True)
+        self.list_stock.setStyleSheet(
+            """
+            QListWidget { background-color: #181a20; border: 1px solid #2e323b; border-radius: 6px; color: #e0e0e0; }
+            QListWidget::item { padding: 4px; border-radius: 4px; }
+            QListWidget::item:selected { background-color: #0078d4; color: #ffffff; }
+            """
+        )
+        self.list_stock.currentItemChanged.connect(lambda item, _old: self._show_stock_note(item))
+        self.list_stock.itemDoubleClicked.connect(lambda _item: self._load_stock())
+        col.addWidget(self.list_stock, 1)
+
+        self.lbl_stock = QLabel("")
+        self.lbl_stock.setWordWrap(True)
+        self.lbl_stock.setStyleSheet("color: #b0b8c6; font-size: 11px;")
+        col.addWidget(self.lbl_stock)
+        return tab
+
+    def _on_tab_changed(self, _index: int):
+        if self.tabs.currentWidget() is not self.tab_stock or self._stock_started:
+            return
+        self._stock_started = True
+        self.lbl_stock.setText("Reading the game's liveries...")
+        worker = StockCarsWorker()
+        worker.ready.connect(self._on_stock_cars)
+        worker.error.connect(self._on_stock_error)
+        self._run_stock_worker(worker)
+
+    def _run_stock_worker(self, worker: QThread):
+        for old in self._stock_workers:
+            old.requestInterruption()
+        self._stock_workers = [w for w in self._stock_workers if w.isRunning()] + [worker]
+        worker.start()
+
+    def _on_stock_error(self, message: str):
+        self._stock_started = False         # try again next time the tab is opened (e.g. after fixing the path)
+        self.lbl_stock.setText(f"❌ {message}")
+
+    def _on_stock_cars(self, cars: List[str]):
+        self.lbl_stock.setText("" if cars else "No stock liveries were found in the game files.")
+        wanted = self.combo_cars.currentText()
+        self.combo_stock_cars.blockSignals(True)
+        self.combo_stock_cars.clear()
+        self.combo_stock_cars.addItems(cars)
+        if wanted in cars:
+            self.combo_stock_cars.setCurrentText(wanted)
+        self.combo_stock_cars.blockSignals(False)
+        self._on_stock_car_selected(self.combo_stock_cars.currentText())
+        if cars and wanted and wanted not in cars:
+            self.lbl_stock.setText(f"'{wanted}' has no stock liveries in your game files. Showing "
+                                   f"'{self.combo_stock_cars.currentText()}' instead.")
+
+    def _on_stock_car_selected(self, car: str):
+        self.list_stock.clear()
+        self.lbl_stock.setText("")
+        if not car:
+            return
+        try:
+            liveries = stock_library().liveries(car)
+        except Exception as e:
+            self.lbl_stock.setText(f"❌ {e}")
+            return
+        blank = QPixmap(THUMB)
+        blank.fill(Qt.GlobalColor.transparent)
+        for s in liveries:
+            item = QListWidgetItem(self._stock_pictures.get((car, s.livery_id)) or QIcon(blank),
+                                   f"#{s.livery_id} — {s.name}")
+            item.setData(Qt.ItemDataRole.UserRole, s)
+            self.list_stock.addItem(item)
+        todo = [s.livery_id for s in liveries if (car, s.livery_id) not in self._stock_pictures]
+        if todo:
+            worker = StockPicturesWorker(car, todo)
+            worker.picture.connect(self._on_stock_picture)
+            self._run_stock_worker(worker)
+
+    def _on_stock_picture(self, car: str, livery_id: int, image: QImage):
+        pixmap = QPixmap.fromImage(image)
+        icon = QIcon(pixmap)
+        icon.addPixmap(pixmap, QIcon.Mode.Selected)     # no blue tint over the picked car
+        self._stock_pictures[(car, livery_id)] = icon
+        if car != self.combo_stock_cars.currentText():
+            return
+        for i in range(self.list_stock.count()):
+            item = self.list_stock.item(i)
+            if item.data(Qt.ItemDataRole.UserRole).livery_id == livery_id:
+                item.setIcon(icon)
+
+    def _show_stock_note(self, item: Optional[QListWidgetItem]):
+        """What will and won't come along for the picked livery."""
+        if item is None:
+            return
+        s: StockLivery = item.data(Qt.ItemDataRole.UserRole)
+        note = f"Base livery: {s.base_livery}."
+        if not s.base_exact:
+            note += " Its special paint isn't offered for custom liveries, so the finish will look a bit different."
+        try:
+            missing = stock_library().missing_parts(self.combo_stock_cars.currentText(), s)
+        except Exception:
+            missing = []
+        if missing:
+            note += f" Can't come along: {', '.join(missing)}."
+        self.lbl_stock.setText(note)
+
+    def _load_stock(self):
+        item = self.list_stock.currentItem()
+        if item is None:
+            QMessageBox.warning(self, "Select Livery", "Please select a stock livery first.")
+            return
+        s: StockLivery = item.data(Qt.ItemDataRole.UserRole)
+        car = self.combo_stock_cars.currentText()
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                tex_img, prev_img, meta = stock_library().load(car, s)
+                used = {int(e["livery_id"]) for e in LiveryInstaller.list_installed_liveries(car)
+                        if str(e.get("livery_id", "")).isdigit()}
+                slot = suggest_slot(s.livery_id, [x.livery_id for x in stock_library().liveries(car)], used)
+            finally:
+                QApplication.restoreOverrideCursor()
+        except Exception as e:
+            QMessageBox.critical(self, "Load Error", f"Failed to open the stock livery:\n{e}")
+            return
+        # the game's names end in the car number ("Ginetta G40 Cup #66"); Install adds the slot's own " #70"
+        team = re.sub(r"\s*#\s*\d+\s*$", "", s.name) or s.name
+        self.selected_texture, self.selected_preview = tex_img, prev_img
+        self.selected_car, self.selected_id, self.selected_team = car, slot, team
+        self.liverySelected.emit(tex_img, prev_img, car, slot, team, meta)
+        self.accept()
+
+    def done(self, result: int):
+        for w in self._stock_workers:
+            w.requestInterruption()
+        for w in self._stock_workers:
+            w.wait()
+        super().done(result)
 
     def _populate_cars(self):
         cars = LiveryInstaller.list_car_folders()
@@ -274,6 +485,9 @@ class LoadLiveryDialog(QDialog):
                 self.lbl_file_info.setStyleSheet("color: #ff8a80; padding: 20px;")
 
     def _on_load_clicked(self):
+        if self.tabs.currentWidget() is self.tab_stock:
+            self._load_stock()
+            return
         current_tab = self.tabs.currentIndex()
 
         if current_tab == 0:

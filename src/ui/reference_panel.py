@@ -7,6 +7,7 @@ from typing import List, Optional, Tuple
 from PIL import Image
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.livery_layers import AUTO, GLOSS, LAYERED_FINISHES, detect_finish
 from src.ui.widgets.image_thumbnail import ImageThumbnail
 from src.utils.constants import REFERENCE_ROLES, SUPPORTED_IMAGE_EXTS
 
@@ -168,6 +170,42 @@ class ReferencePanel(QGroupBox):
         self.prompt_text.textChanged.connect(self._on_style_text_changed)
         layout.addWidget(self.prompt_text)
 
+        # Paint finish: read from the prompt ("a chrome livery with ..."), or picked here
+        finish_row = QHBoxLayout()
+        finish_row.setSpacing(6)
+        finish_label = QLabel("Paint finish:")
+        finish_label.setStyleSheet("color: #b0b0b0; font-size: 11px; font-weight: bold;")
+        finish_row.addWidget(finish_label)
+        self.combo_paint_finish = QComboBox()
+        self.combo_paint_finish.addItem("Auto (from prompt)", AUTO)
+        for name in (GLOSS,) + LAYERED_FINISHES:
+            self.combo_paint_finish.addItem(name, name)
+        self.combo_paint_finish.setToolTip(
+            "Auto reads the finish from your prompt, e.g. 'a chrome livery with red stripes'.\n"
+            "Metallic, Chrome and Matte: the AI returns the paint and the stickers as two layers. The paint gets the\n"
+            "finish, the logos and numbers stay normal gloss. Costs one extra picture per request.\n"
+            "Gloss: one picture, as before.")
+        self.combo_paint_finish.currentIndexChanged.connect(self._update_finish_hint)
+        finish_row.addWidget(self.combo_paint_finish)
+        self.lbl_paint_finish = QLabel()
+        self.lbl_paint_finish.setStyleSheet("color: #8c9099; font-size: 11px;")
+        finish_row.addWidget(self.lbl_paint_finish, 1)
+        layout.addLayout(finish_row)
+        self._update_finish_hint()
+
+    def get_paint_finish(self) -> str:
+        """Gloss / Metallic / Chrome / Matte - with Auto, what the prompt asks for."""
+        picked = self.combo_paint_finish.currentData()
+        if picked != AUTO:
+            return picked
+        custom = self._custom_user_prompt or ""
+        return detect_finish(self.get_prompt()) if self.get_prompt() else detect_finish(custom)
+
+    def _update_finish_hint(self, _index: int = 0) -> None:
+        finish = self.get_paint_finish()
+        self.lbl_paint_finish.setText("Gloss: one picture" if finish == GLOSS
+                                      else f"{finish} paint, stickers on their own layer")
+
     def _add_reference_dialog(self):
         if len(self.thumbnails) >= MAX_REFERENCES:
             QMessageBox.information(
@@ -233,11 +271,13 @@ class ReferencePanel(QGroupBox):
         # If user edits the base style text, clear custom prompt override so auto-prompt incorporates changes
         if self._custom_user_prompt is not None:
             self.clear_custom_prompt()
+        self._update_finish_hint()
 
     def set_custom_prompt(self, user_prompt: str, sys_instruction: str) -> None:
         self._custom_user_prompt = user_prompt
         self._custom_system_instruction = sys_instruction
         self.custom_badge.show()
+        self._update_finish_hint()
 
     def get_custom_prompt(self) -> Optional[Tuple[str, str]]:
         if self._custom_user_prompt is not None:

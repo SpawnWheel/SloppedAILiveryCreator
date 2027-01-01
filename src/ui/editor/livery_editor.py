@@ -2394,12 +2394,24 @@ class PaintEditorWidget(QMainWindow):
         prm = dlg.params()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            sticker_arr, key = livery_tools.split_colour(arr, prm["colour"], prm["tolerance"], prm["softness"])
+            if prm["weathered"]:
+                sticker_arr, key, shade = livery_tools.split_colour_weathered(
+                    arr, prm["colour"], prm["tolerance"], prm["softness"])
+                # pale scuffs -> darker (tarnished) chrome: the tint, darkened per pixel
+                chrome_arr = np.empty((H, W, 4), np.uint8)
+                for c, t in enumerate(prm["tint"]):
+                    chrome_arr[..., c] = np.clip(shade * float(t), 0, 255).astype(np.uint8)
+                chrome_arr[..., 3] = 255
+                del shade
+                chrome_img = numpy_rgba_to_qimage(chrome_arr)
+                del chrome_arr
+            else:
+                sticker_arr, key = livery_tools.split_colour(arr, prm["colour"], prm["tolerance"], prm["softness"])
+                chrome_img = new_image(W, H)
+                chrome_img.fill(QColor(*prm["tint"]))
             sticker = RasterLayer(f"{layer.name} (sticker)", numpy_rgba_to_qimage(sticker_arr))
             sticker.finish = "Sticker"
             sticker.visible, sticker.opacity, sticker.blend = layer.visible, layer.opacity, layer.blend
-            chrome_img = new_image(W, H)
-            chrome_img.fill(QColor(*prm["tint"]))
             chrome = RasterLayer("Chrome", chrome_img)
             chrome.finish = "Chrome"
             bases = [l for l in self.doc.layers if not is_sticker(l) and l is not layer]
@@ -2409,7 +2421,8 @@ class PaintEditorWidget(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         share = float((key > 127).mean()) * 100
-        self._flash(f"Done: ~{share:.0f}% of the sheet is now chrome (layer 'Chrome' in BASE PAINT), the rest is the "
+        worn = " (scuffs as tarnished chrome)" if prm["weathered"] else ""
+        self._flash(f"Done: ~{share:.0f}% of the sheet is now chrome{worn} (layer 'Chrome' in BASE PAINT), the rest is the "
                     "sticker on top. Repaint the Chrome layer to tint it, or add more Chrome layers for coloured "
                     "chrome bits. Install on the car's Chrome base livery.")
         self.finishesChanged.emit()

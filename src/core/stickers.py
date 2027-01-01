@@ -185,7 +185,7 @@ def fit_to_area(solid: np.ndarray, area: np.ndarray) -> Tuple[float, float, floa
     return 1.0, 0.0, 0.0
 
 
-def split(sheet: Image.Image, mask: np.ndarray) -> List[Sticker]:
+def split(sheet: Image.Image, mask: np.ndarray, max_stickers: int = MAX_STICKERS) -> List[Sticker]:
     """
     Cuts a transparent sheet into separate stickers. mask: the selected areas (sheet size, > 0 = selected) - each
     sticker goes to the area it lies on and is moved / shrunk to fit it; anything not touching an area is dropped.
@@ -270,7 +270,7 @@ def split(sheet: Image.Image, mask: np.ndarray) -> List[Sticker]:
         fit = (s, dx * k, dy * k, *pivot)
         c, g = _groups(mine.astype(np.uint8), gap)
         ids = [j for j in range(1, c + 1) if int((mine & (g == j)).sum()) >= min_px]
-        if len(ids) > MAX_STICKERS:
+        if len(ids) > max_stickers:
             cut(np.isin(g, ids) & mine, i + 1, fit)
         else:
             for j in ids:

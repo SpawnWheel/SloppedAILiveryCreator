@@ -11,12 +11,13 @@ from typing import List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-from src.core import template_fit
+from src.core import livery_layers, template_fit
+from src.core.ai_costs import costs
 from src.core.config import config
 from src.utils.constants import (AVAILABLE_AI_MODELS, DEFAULT_AI_MODEL, DEFAULT_SEARCH_TYPES, FALLBACK_AI_MODEL,
                                  INTERACTIONS_AI_MODELS)
 
-# Thinking level for every livery / panel / refinement / wheel request (config: ai_thinking_level).
+# Thinking level for every livery / panel / refinement request (config: ai_thinking_level).
 # Nano Banana 3 / 2.1 have minimal / medium (API default) / high; Gemini 3.1 Flash Image has minimal / high.
 # MEDIUM since 10 Dec 2026: HIGH + search took a Nano Banana 3 livery from 42 s to 83 s with no visible gain in a
 # side-by-side test. (The screenshot green-screen keeps its own HIGH - see preview_builder.)
@@ -24,8 +25,12 @@ DEFAULT_THINKING_LEVEL = "MEDIUM"
 # Helmet / suit textures: one request per part (up to 7 per set), so they think as little as the model allows
 # (config: ai_gear_thinking_level). The models offer MINIMAL / MEDIUM / HIGH - there is no LOW.
 DEFAULT_GEAR_THINKING_LEVEL = "MINIMAL"
+# Wheel rims: a simple round design on a fixed sheet - minimal thinking too (config: ai_rim_thinking_level).
+DEFAULT_RIM_THINKING_LEVEL = "MINIMAL"
 # A Nano Banana 3 request normally answers in 30-90 s; no answer in this long = stalled (sent once more).
 DEFAULT_TIMEOUT_SECONDS = 180
+# Paint + stickers as two images takes longer (Google: allow 300 s or more); giving up early would pay for it twice.
+LAYERS_TIMEOUT_SECONDS = 420
 
 
 # ----------------------------------------------------------------------------------------------
@@ -202,6 +207,55 @@ class AIEngine:
         using Gemini image generation (Nano Banana 3 by default).
         Returns a 4K (4096 x 4096) RGBA PIL Image; self.last_interaction_id is the request to continue from.
         """
+        contents, effective_system_instruction, aspect, post, effective_prompt = self._livery_request(
+            wireframe, references, prompt, system_instruction, target_resolution)
+        result = self._run_image_request(
+            contents, effective_system_instruction, target_resolution, model_name, label="livery",
+            aspect_ratio=aspect, postprocess=post,
+        )
+        self.last_notes = []
+        livery_interaction = self.last_interaction_id
+        if wireframe is not None and config.get("orientation_pass", True):
+            result = self.fix_rotated_panels(result, wireframe, references,
+                                             self._design_brief(prompt or effective_prompt), model_name)
+        # the panel passes are separate requests: refinements continue the main livery's conversation
+        self.last_interaction_id = livery_interaction
+        return result
+
+    def generate_livery_layers(
+        self,
+        wireframe: Optional[Image.Image],
+        references: List[Tuple[Image.Image, str]],
+        finish: str,
+        prompt: str = "",
+        system_instruction: Optional[str] = None,
+        target_resolution: int = 4096,
+        model_name: Optional[str] = None,
+        sizes: Tuple = ("4K", "2K", None),
+    ) -> "livery_layers.LiveryLayers":
+        """
+        The same request as generate_livery(), but the paint and the stickers come back as two sheets (see
+        livery_layers). finish: "Chrome" / "Metallic" / "Matte" - the finish the app will put on the paint.
+        Every returned sheet is billed as an image. The upright-panel pass is not run: it repaints a flat picture.
+        """
+        contents, system, aspect, post, _ = self._livery_request(
+            wireframe, references, prompt, system_instruction, target_resolution)
+        contents[-1] += "\n\n" + livery_layers.layer_rules(finish)
+        self.last_notes = []
+        images = self._run_image_request(
+            contents, system, target_resolution, model_name, sizes=sizes, label="livery layers", aspect_ratio=aspect,
+            postprocess=post, models=self._layer_models(model_name), thinking_level="HIGH", layers=True)
+        return livery_layers.sort_layers(images, finish)
+
+    def _layer_models(self, model_name: Optional[str] = None) -> List[str]:
+        models = [m for m in self._models_to_try(model_name) if m in INTERACTIONS_AI_MODELS]
+        if not models:
+            raise RuntimeError("Paint and stickers as separate layers need Nano Banana 3 (gemini-nano-banana-3). "
+                               "Pick it in Settings, or set Paint finish to Gloss.")
+        return models
+
+    def _livery_request(self, wireframe, references, prompt, system_instruction, target_resolution):
+        """(contents, system instruction, aspect ratio, postprocess, prompt) of a new-livery request."""
         if not self.is_configured():
             raise ValueError(
                 "Gemini API key is not configured. Please enter your Google AI Studio API key in Settings."
@@ -258,18 +312,7 @@ class AIEngine:
             out_size = template_fit.sheet_size(prep.original_size, target_resolution)  # short side = game res
             post = lambda img: template_fit.restore_geometry(img.convert("RGBA"), prep, out_size)  # noqa: E731
 
-        result = self._run_image_request(
-            contents, effective_system_instruction, target_resolution, model_name, label="livery",
-            aspect_ratio=aspect, postprocess=post,
-        )
-        self.last_notes = []
-        livery_interaction = self.last_interaction_id
-        if wireframe is not None and config.get("orientation_pass", True):
-            result = self.fix_rotated_panels(result, wireframe, references,
-                                             self._design_brief(prompt or effective_prompt), model_name)
-        # the panel passes are separate requests: refinements continue the main livery's conversation
-        self.last_interaction_id = livery_interaction
-        return result
+        return contents, effective_system_instruction, aspect, post, effective_prompt
 
     # ------------------------------------------------------------------
     # Orientation pass: panels the template says are stored rotated
@@ -547,6 +590,13 @@ class AIEngine:
                 self._interactions_timeout = timeout
             return self._interactions_client
 
+    def _layers_client(self):
+        """Own client with the longer layer timeout (the shared one may be in use by another thread)."""
+        from google import genai
+
+        timeout = max(self.request_timeout(), LAYERS_TIMEOUT_SECONDS)
+        return genai.Client(api_key=self._api_key, http_options={"api_version": "v1beta", "timeout": timeout * 1000})
+
     @staticmethod
     def _png_bytes(img: Image.Image) -> bytes:
         buf = io.BytesIO()
@@ -587,6 +637,12 @@ class AIEngine:
     @classmethod
     def _extract_interaction_image(cls, interaction) -> Tuple[Optional[Image.Image], str]:
         """The last model_output image of an interaction (thought steps skipped). Returns (image, text_or_reason)."""
+        images, info = cls._extract_interaction_images(interaction)
+        return (images[-1] if images else None), info
+
+    @classmethod
+    def _extract_interaction_images(cls, interaction) -> Tuple[List[Image.Image], str]:
+        """Every model_output image of an interaction in the order returned. Returns (images, text_or_reason)."""
         images, texts = [], []
         for step in getattr(interaction, "steps", None) or []:
             if getattr(step, "type", None) != "model_output":
@@ -604,19 +660,20 @@ class AIEngine:
             if img is not None:
                 images.append(img)
         if images:
-            return images[-1], ""
+            return images, ""
         status = getattr(interaction, "status", None)
         errs = getattr(interaction, "errors", None)
         if status and status != "completed":
             texts.append(f"status={status}")
         if errs:
             texts.append(f"errors={errs}")
-        return None, " | ".join(texts)[:400]
+        return [], " | ".join(texts)[:400]
 
     def _interaction_attempt(self, model: str, contents: list, system_instruction: str, size_opt,
                              aspect_ratio: str, thinking: str, search: List[str],
-                             previous_interaction_id: Optional[str], background: Optional[str] = None):
-        """One client.interactions.create call. Returns (image, info, interaction_id)."""
+                             previous_interaction_id: Optional[str], background: Optional[str] = None,
+                             layers: bool = False):
+        """One client.interactions.create call. Returns (image, info, interaction_id); layers: a list of images."""
         fmt = {"type": "image", "mime_type": "image/png"}
         if aspect_ratio:
             fmt["aspect_ratio"] = aspect_ratio
@@ -634,7 +691,17 @@ class AIEngine:
         if search:
             names = {"web": "web_search", "image": "image_search"}
             kwargs["tools"] = [{"type": "google_search", "search_types": [names[s] for s in search if s in names]}]
-        interaction = self._interactions().interactions.create(**kwargs)
+        client = self._layers_client() if layers else self._interactions()
+        try:
+            interaction = client.interactions.create(**kwargs)
+        except Exception as e:
+            if "timed out" in str(e).lower() or "timeout" in str(e).lower():
+                costs.no_answer(model)
+            raise
+        costs.interaction(model, interaction)
+        if layers:
+            images, info = self._extract_interaction_images(interaction)
+            return images or None, info, getattr(interaction, "id", None)
         img, info = self._extract_interaction_image(interaction)
         return img, info, getattr(interaction, "id", None)
 
@@ -654,6 +721,7 @@ class AIEngine:
         models: Optional[List[str]] = None,
         use_search: Optional[bool] = None,
         thinking_level: Optional[str] = None,
+        layers: bool = False,
     ) -> Image.Image:
         """
         Sends one multimodal request, walking through models and output sizes until an image comes back.
@@ -672,16 +740,19 @@ class AIEngine:
         background: "transparent" asks Nano Banana 3 for a PNG with alpha (ignored by older models).
         models: try only these (default: the chosen model, then every fallback). use_search=False: no search tool.
         thinking_level: this request's thinking level instead of config `ai_thinking_level` ("" = model default).
+        layers: return the list of ALL images in the answer (paint, stickers), each postprocessed. Nano Banana 3 only.
         """
         from google import genai
         from google.genai import types
 
         self.last_interaction_id = None
+        costs.doing(label)
         client = genai.Client(api_key=self._api_key)
         errors: List[str] = []
         thinking = self.thinking_level() if thinking_level is None else str(thinking_level).strip().upper()
         search = self.search_types() if use_search is not False else []
         chain_id = previous_interaction_id if chained_contents else None
+        wait_s = max(self.request_timeout(), LAYERS_TIMEOUT_SECONDS) if layers else self.request_timeout()
 
         def make_config(size_opt, with_thinking: bool, with_search: bool):
             image_cfg = (
@@ -730,12 +801,14 @@ class AIEngine:
                                 result = self._interaction_attempt(
                                     current_model, chained_contents if use_chain else contents, system_instruction,
                                     size_opt, aspect_ratio, thinking if use_thinking else "",
-                                    search if use_search else [], chain_id if use_chain else None, background)
+                                    search if use_search else [], chain_id if use_chain else None, background,
+                                    **({"layers": True} if layers else {}))
                             else:
                                 response = client.models.generate_content(
                                     model=current_model, contents=contents,
                                     config=make_config(size_opt, use_thinking, use_search),
                                 )
+                                costs.content(current_model, response)
                             break
                         except Exception as e:
                             m = str(e)
@@ -749,7 +822,7 @@ class AIEngine:
                                 if stalled or not via_interactions:
                                     raise
                                 stalled = True
-                                print(f"[AIEngine] {current_model} gave no answer in {self.request_timeout()} s - "
+                                print(f"[AIEngine] {current_model} gave no answer in {wait_s} s - "
                                       "sending the same request once more")
                                 continue
                             if use_chain and ("404" in m or "400" in m or "not found" in m.lower()
@@ -781,6 +854,13 @@ class AIEngine:
                         self._log_grounding(response, label)
                         img, info = self._extract_image(response)
                         interaction_id = None
+                    if layers and img:
+                        print(f"[AIEngine] {label}: got {', '.join(f'{i.size} {i.mode}' for i in img)} from {current_model}")
+                        self.last_interaction_id = interaction_id
+                        # plain RGBA resize (premultiplied): keeping colour under clear pixels would give stickers dark rims
+                        square = (target_resolution, target_resolution)
+                        done = postprocess or (lambda i: i.convert("RGBA").resize(square, Image.Resampling.LANCZOS))
+                        return [done(i) for i in img]
                     if img is not None:
                         print(f"[AIEngine] {label}: got {img.size} {img.mode} from {current_model}"
                               f"{' (interaction ' + interaction_id + ')' if interaction_id else ''}")
@@ -797,7 +877,7 @@ class AIEngine:
                         raise RuntimeError(f"Gemini rejected the API key / permissions: {msg}") from e
                     if via_interactions and ("timed out" in msg.lower() or "timeout" in msg.lower()):
                         # stalled twice: don't start yet another wait at a smaller size - say so and stop
-                        mins = self.request_timeout() / 60
+                        mins = wait_s / 60
                         raise RuntimeError(
                             f"{current_model} didn't answer within {mins:g} minutes, twice, so the request was "
                             "stopped. Google seems busy - try again in a moment.") from e
@@ -904,6 +984,7 @@ class AIEngine:
         target_resolution: int = 4096,
         model_name: Optional[str] = None,
         previous_interaction_id: Optional[str] = None,
+        layer_finish: str = "",
     ) -> Image.Image:
         """
         Refines an existing 2D livery texture map using Gemini multimodal generation
@@ -915,6 +996,9 @@ class AIEngine:
         thinking - and only the current sheet, the markup and the notes are sent. The current sheet is always sent
         because the app post-processes every result (template fit, upright panels), so it differs slightly from
         the image Google kept. Without an id (hand-painted / loaded versions, older models) everything is sent.
+
+        layer_finish: "Chrome" / "Metallic" / "Matte" when the version has paint and stickers as layers. The answer
+        then comes back in those two layers again (returns livery_layers.LiveryLayers instead of an image).
         """
         if not self.is_configured():
             raise ValueError(
@@ -992,6 +1076,16 @@ class AIEngine:
             chained = self.build_chained_refinement(curr_copy, annot_copy if annotated_livery is not None else None,
                                                     notes)
 
+        if layer_finish:
+            rules = "\n\n" + livery_layers.layer_rules(layer_finish)
+            for request in (contents, chained):
+                if request:
+                    request[-1] += rules
+            images = self._run_image_request(
+                contents, system_instruction, target_resolution, model_name, label="refinement layers",
+                previous_interaction_id=previous_interaction_id, chained_contents=chained,
+                models=self._layer_models(model_name), thinking_level="HIGH", layers=True)
+            return livery_layers.sort_layers(images, layer_finish)
         return self._run_image_request(
             contents, system_instruction, target_resolution, model_name, label="refinement",
             previous_interaction_id=previous_interaction_id, chained_contents=chained,
@@ -1465,84 +1559,147 @@ class AIEngine:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def build_wheel_system_instruction() -> str:
+    def build_tyre_system_instruction() -> str:
         return (
-            "You are an expert automotive texture artist for the racing simulator Automobilista 2.\n"
-            "You repaint WHEEL RIM texture maps (rim_diff). The first image is the car's existing rim texture/template: "
-            "a flat UV texture sheet containing the rim face, spokes, lip, centre-lock nut and bolt details.\n\n"
-            "MANDATORY RULES:\n"
-            "1. Keep EXACTLY the same UV layout, shapes, positions and scale as the rim template. Do not move, add or remove spokes, holes or islands.\n"
-            "2. Only change colours, finish and small decals (e.g. rim manufacturer logo, a pin-stripe on the lip).\n"
-            "3. Preserve the template's shading, highlights, ambient occlusion and machined detail so the rim still reads as 3D in game.\n"
-            "4. Keep transparent / black background areas of the template the same.\n"
-            "5. Output a flat 1:1 texture sheet only. Never render a 3D wheel, tyre, car or scene."
+            "You are a race team's livery designer doing the tyre sidewall branding of a car in the racing simulator "
+            "Automobilista 2. Image 1 is the tyre's flat texture sheet: the black rubber sidewall is the wide ring, "
+            "seen from the side of the car (inner edge = against the rim, outer edge = the tread).\n\n"
+            "SAME SHEET: return exactly the framing of Image 1 - my app lays your picture on top of it without "
+            "moving it. Everything you draw sits inside the sidewall ring.\n\n"
+            "LETTERING: it follows the curve of the ring, letters upright with their tops towards the outer edge, "
+            "like the lettering on a real racing tyre. Brand names are spelled exactly as asked and never mirrored. "
+            "Real brands look like their real logos. A brand name usually appears twice, on opposite sides of the "
+            "ring. Coloured compound bands or rings run all the way around.\n\n"
+            "ONLY THE NEW ARTWORK: return a transparent PNG holding only the new lettering, logos and bands, in flat "
+            "solid colours. The rubber, its texture and the existing moulded lettering stay as they are: never "
+            "redraw or copy them. No shading, gloss, tyre, wheel or scene."
         )
 
-    def generate_wheel(
+    def generate_tyre_layer(self, tyre_template: Image.Image, body_livery: Optional[Image.Image] = None,
+                            prompt: str = "", model_name: Optional[str] = None) -> Image.Image:
+        """Sidewall lettering / bands for TIREDIFF on a transparent sheet of the template's size (Nano Banana 3)."""
+        from src.core import rims, stickers as st
+
+        if not self.is_configured():
+            raise ValueError("Gemini API key is not configured. Please enter it in Settings.")
+        models = [m for m in self._models_to_try(model_name) if m in INTERACTIONS_AI_MODELS]
+        if not models:
+            raise RuntimeError("Tyre lettering needs Nano Banana 3 (gemini-nano-banana-3). Pick it in Settings.")
+        guide = rims.tyre_guide(tyre_template)
+        framed, aspect, off = self._pad_to_ratio(guide)
+        contents: list = [framed]
+        lines = ["TASK: brand this tyre's sidewall.", "- Image 1: the tyre's texture sheet (shown brightened)."]
+        if body_livery is not None:
+            contents.append(self._image_block(body_livery, 1536))
+            lines.append("- Image 2: the car's livery, only for its colours and style. Never copy its artwork.")
+        lines += ["", "REQUEST:", prompt.strip() if prompt and prompt.strip() else
+                  "Racing tyre lettering in a colour that suits the livery.", "",
+                  "Return a transparent PNG with exactly the framing of Image 1."]
+        contents.append("\n".join(lines))
+        img = self._run_image_request(
+            contents, self.build_tyre_system_instruction(), max(framed.size), model_name, sizes=("2K", "1K", None),
+            label="tyre", aspect_ratio=aspect, postprocess=lambda im: im.convert("RGBA"), background="transparent",
+            models=models, thinking_level=str(config.get("ai_rim_thinking_level", DEFAULT_RIM_THINKING_LEVEL) or ""))
+        if img.size != framed.size:
+            img = img.resize(framed.size, Image.Resampling.LANCZOS)
+        img = img.crop((off[0], off[1], off[0] + guide.width, off[1] + guide.height))
+        if st.clear_share(img) < 0.02:
+            raise RuntimeError("the AI sent a picture without a transparent background. Please try again.")
+        img, copied = st.drop_copied(img, guide.convert("RGB"))
+        if copied > 0:
+            print(f"[AIEngine] tyre: removed rubber / old lettering the model copied ({copied:.0%} of what it drew)")
+        if st.clear_share(img) > 0.9995:
+            raise RuntimeError("the AI returned no lettering. Try e.g. 'yellow PIRELLI P ZERO lettering'.")
+        return img.resize(tyre_template.size, Image.Resampling.LANCZOS) if img.size != tyre_template.size else img
+
+    @staticmethod
+    def build_rim_system_instruction(accents: bool = False) -> str:
+        head = (
+            "You are a race team's livery designer painting the wheel rims of a car in the racing simulator "
+            "Automobilista 2. Image 1 is the rim's flat texture sheet in plain grey primer: the round rim face with "
+            "its spokes in the middle, small separate parts (barrel, nuts, caps) around it. It is transparent where "
+            "there is no rim: between the spokes and between the parts.\n\n"
+            "SAME SHEET: return exactly the framing of Image 1. Every spoke, hole and part keeps its exact position, "
+            "size and shape - my app lays your picture on top of Image 1 without moving it. Never add, remove or "
+            "redesign spokes, and never paint over a hole. No tyre, car, scene or 3D view.\n\n"
+            "ONLY PAINT: plain, flat paint colours. My app adds the rim's own grooves, bolts, shadows and highlights "
+            "afterwards, so leave all shading out: white is pure #FFFFFF all over, not light grey. No gloss, "
+            "reflections, metal texture, gradients that imitate light, dirt or brushed effects.\n\n"
+            "DESIGN: what real teams do with rims - one strong main colour, a contrasting lip or lip stripe, "
+            "coloured spokes or spoke edges, small lettering along the lip. The wheel spins, so repeat it evenly "
+            "around the centre, unless the request asks for something one-off such as a single coloured spoke."
+        )
+        if accents:
+            return head + (
+                "\n\nACCENTS ONLY: the rim already has its base colour. Return a transparent PNG with only the added "
+                "accents. All of the remaining rim is fully transparent: never repaint or copy the base colour.")
+        return head + ("\n\nWHOLE RIM: paint every part of the sheet, up to its edges. Return a transparent PNG that "
+                       "is see-through exactly where Image 1 is.")
+
+    def generate_rim_layer(
         self,
         rim_template: Image.Image,
         body_livery: Optional[Image.Image] = None,
         prompt: str = "",
-        is_blur: bool = False,
-        target_resolution: int = 1024,
+        base_colour: Optional[Tuple[int, int, int]] = None,
+        accents_only: bool = False,
         model_name: Optional[str] = None,
     ) -> Image.Image:
-        """Repaints a rim texture (rim_diff / rim_blur_diff) to match the body livery and the user's prompt."""
+        """
+        Paints a rim: returns flat colours on a transparent sheet of the template's size (src/core/rims.py adds the
+        rim's shading and keeps its holes).
+        accents_only: just stripes / lettering / coloured spokes to go on top of `base_colour`, so the colour under
+        them can still be changed for free. Needs Nano Banana 3, the only model with transparent output.
+        """
+        from src.core import rims, stickers as st
+
         if not self.is_configured():
             raise ValueError("Gemini API key is not configured. Please enter it in Settings.")
+        models = None
+        if accents_only:
+            models = [m for m in self._models_to_try(model_name) if m in INTERACTIONS_AI_MODELS]
+            if not models:
+                raise RuntimeError("Accents need Nano Banana 3 (gemini-nano-banana-3). Pick it in Settings.")
 
-        contents: list = []
-        tpl = template_fit.flatten_template(rim_template)
-        contents.append(tpl)
-        lines = [
-            "TASK: Repaint this wheel rim texture sheet.",
-            "- Image 1: the rim texture to repaint (keep its exact layout and shading).",
-        ]
+        guide = rims.ai_guide(rim_template, base_colour) if accents_only and base_colour else rims.ai_guide(rim_template)
+        if max(guide.size) < 1024:
+            guide = guide.resize((1024, round(1024 * guide.height / guide.width)), Image.Resampling.LANCZOS)
+        framed, aspect, off = self._pad_to_ratio(guide)
+        contents: list = [framed]
+        wish = prompt.strip() if prompt else ""
+        if accents_only:
+            lines = ["TASK: add accents to this rim.",
+                     "- Image 1: the rim's texture sheet in its base colour (stays as it is)."]
+        else:
+            lines = ["TASK: paint this rim.", "- Image 1: the rim's texture sheet in grey primer."]
         if body_livery is not None:
-            body = body_livery.convert("RGB")
-            body.thumbnail((1536, 1536), Image.Resampling.LANCZOS)
-            contents.append(body)
-            lines.append("- Image 2: the car's body livery. Pick rim colours that complement it (main colour, accent colour or a neutral like gloss black / gunmetal / gold as appropriate).")
-        if is_blur:
-            lines.append("NOTE: this is the MOTION-BLUR version of the rim shown when the wheel spins fast. Keep it soft and blurred - just recolour it consistently.")
-        lines.append("")
-        lines.append("--- STYLE REQUEST ---")
-        lines.append(prompt.strip() if prompt and prompt.strip() else "Colour the rims to match the livery in a clean, professional motorsport style.")
-        lines.append("")
-        lines.append("Output ONLY the repainted flat rim texture with an identical layout to Image 1.")
+            contents.append(self._image_block(body_livery, 1536))
+            lines.append("- Image 2: the livery of the car these rims go on, as a flat texture sheet. Only for its "
+                         "colours and style: never copy its panels or artwork onto the rim.")
+        default = ("Accents that tie the rim to the livery, e.g. a lip stripe in its accent colour." if accents_only
+                   else "Rims that match the livery like a professional race team would choose them.")
+        lines += ["", "REQUEST (it decides the colours and the design):", wish or default, "",
+                  "Return a transparent PNG with exactly the framing of Image 1."]
         contents.append("\n".join(lines))
 
-        alpha = rim_template.convert("RGBA").getchannel("A")
-
-        def post(img: Image.Image) -> Image.Image:
-            out = self._finalize_image(img, target_resolution)
-            out, _ = template_fit.lock_to_template(out, None, previous=tpl, do_clip=False)
-            if alpha.getextrema()[0] < 255:  # keep the template's transparent areas
-                out.putalpha(alpha.resize(out.size))
-            return out
-
-        return self._run_image_request(
-            contents,
-            self.build_wheel_system_instruction(),
-            target_resolution,
-            model_name,
-            sizes=("2K", "1K", None),
-            label="wheel rim",
-            postprocess=post,
-        )
-
-    @staticmethod
-    def generate_mock_wheel(
-        rim_template: Image.Image, body_livery: Optional[Image.Image] = None, target_resolution: int = 1024
-    ) -> Image.Image:
-        """Offline fallback: tints the rim template with the livery's main colour."""
-        from src.core.image_processor import ImageProcessor
-
-        color = (40, 40, 44)
-        if body_livery is not None:
-            color = ImageProcessor.dominant_colors(body_livery, 1)[0]
-        tinted = ImageProcessor.tint_texture(rim_template, color, 0.9)
-        return tinted.resize((target_resolution, target_resolution), Image.Resampling.LANCZOS)
+        img = self._run_image_request(
+            contents, self.build_rim_system_instruction(accents_only), max(framed.size), model_name,
+            sizes=("2K", "1K", None), label="rim", aspect_ratio=aspect, postprocess=lambda im: im.convert("RGBA"),
+            background="transparent", models=models,
+            thinking_level=str(config.get("ai_rim_thinking_level", DEFAULT_RIM_THINKING_LEVEL) or ""))
+        if img.size != framed.size:
+            img = img.resize(framed.size, Image.Resampling.LANCZOS)
+        img = img.crop((off[0], off[1], off[0] + guide.width, off[1] + guide.height))
+        if not accents_only:
+            return rims.fit_layer(img, rim_template)
+        if st.clear_share(img) < 0.02:
+            raise RuntimeError("the AI sent a picture without a transparent background. Please try again.")
+        img, copied = st.drop_copied(img, guide.convert("RGB"))
+        if copied > 0:
+            print(f"[AIEngine] rim: removed base colour the model copied ({copied:.0%} of what it drew)")
+        if st.clear_share(img) > 0.9995:
+            raise RuntimeError("the AI returned no accents. Try describing them, e.g. 'thin red stripe on the lip'.")
+        return img.resize(rim_template.size, Image.Resampling.LANCZOS) if img.size != rim_template.size else img
 
     # ------------------------------------------------------------------
     # Driver gear: helmet, visor, race suit, gloves, seatbelts

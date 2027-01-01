@@ -18,6 +18,15 @@ A desktop application in Python (PySide6) that automates the creation and instal
      - *Sponsor / Decal*
    - Text prompt input for numbers, driver names, and livery themes.
 
+   - **Paint finish** (under the prompt): *Auto* reads it from your prompt ("a chrome livery with ..."), or pick
+     Gloss / Metallic / Chrome / Matte. With Metallic, Chrome or Matte the AI returns **two layers** in one request:
+     the paint (gets the finish) and the stickers on top (logos, names, numbers - always normal gloss). They open in
+     the Paint Editor with **every logo on its own layer** (`V` to drag, scale or turn it), the matching Base Livery is picked, and refinements keep the layers. Parts you call
+     "not chrome" in the prompt go on the sticker layer. Needs Nano Banana 3; costs one extra picture per request.
+
+   - **Session cost** (menu bar, top right): about how much the AI requests cost since you opened the app. Hover for each
+     request. An estimate from Google's list prices - your Google bill is the exact figure.
+
 3. **Interactive Markup Canvas & Drawing Tools**:
    - Draw visual notes, arrows, boxes, and text callouts directly onto the livery texture.
    - Color presets, custom palette picker, and adjustable brush sizes.
@@ -32,6 +41,7 @@ A desktop application in Python (PySide6) that automates the creation and instal
 5. **Edit Already Created Liveries**:
    - Load existing custom liveries directly from AMS2 `Overrides/` car configurations.
    - Or open raw `.dds`, `.png`, `.jpg`, `.tga` files from anywhere on disk.
+   - Or start from one of the game's own liveries: the **Stock AMS2 livery** tab reads them from your AMS2 install.
    - Annotate, iterate with AI refinement, and commit changes back into the game.
 
 6. **In-Game Menu Preview (2048×768, transparent)**:
@@ -40,6 +50,9 @@ A desktop application in Python (PySide6) that automates the creation and instal
      fine-tune rotation / size / position / mirror / edge softness. Save it as a PNG and/or use it as the preview.
      No API key? Drag a box around the car on the screenshot and it is cut out locally (OpenCV GrabCut; dark ground
      shadow under the body may stay). `pip install rembg` adds an optional local matting model.
+   - **One step with a reference**: choose a reference preview for the car once (remembered per car). From then on, opening
+     a screenshot draws the finished preview straight away in the reference's pose, background removed (one AI request).
+     **✂ Cut out instead** uses the game's own picture; a box around the car is optional for that.
    - **Upload…** uses an image as-is (centre-cropped to 8:3, never stretched).
    - Seamless 1-click fallback to the auto-generated flatpack crop.
    - Why 2048×768 and not the 2048×600 the `_dist.xml` mentions: the game shows previews in an ~8:3 frame, so
@@ -81,8 +94,17 @@ A desktop application in Python (PySide6) that automates the creation and instal
 11. **🛞 Wheels / Rims** (new in 1.1):
    - Reads each car's `<car>_dist.xml` to list its real **Base Liveries** (e.g. `Default`, `Matte`, `Chrome`, or
      paint names like `ViperWhite`) and which textures it lets you override.
-   - Load the rim texture(s) from the car's template pack, then **Quick recolour** (keeps shading), **✨ Match Livery
-     with AI**, or **🖌 Paint by hand**. Installed as `WHEELDIFF` / `WHEELBLURDIFF` next to `body.dds`.
+   - Load the rim texture from the car's template pack (PSD, DDS or PNG), then **✨ Paint rim with AI** (whole rim,
+     or just accents on a transparent layer over your own colour) or pick a **Rim colour** - exactly that colour, pure
+     white included, with the rim's own grooves and bolts. Every AI design is kept (◀ ▶).
+   - **Tyre sidewall** (`TIREDIFF`, `tire_diff.dds`, 1024² DXT1 - 292 of 307 cars): load the tyre texture (e.g.
+     `COMMON_TIRE_DIFF.psd`), select its card and the AI adds lettering / compound bands on a transparent layer
+     (Nano Banana 3); the rubber stays as it is.
+   - Rim AI requests use minimal thinking (config `ai_rim_thinking_level`, default `MINIMAL`).
+   - The **spinning rim is made from the rim without AI** (turned 5-60° around its centre). Loading the car's own
+     blur texture too is optional: its see-through pattern and blur strength are then used.
+   - See-through spoke holes are kept: a rim with them installs as DXT5 like Reiza's own, not as solid DXT1.
+     Installed as `WHEELDIFF` / `WHEELBLURDIFF` next to `body.dds`.
 
 12. **🖌 Paint Editor tab** — a Photoshop / GIMP-style workspace for finishing AI results by hand (or painting a
     livery from a blank canvas):
@@ -97,6 +119,8 @@ A desktop application in Python (PySide6) that automates the creation and instal
      panels**.
    - **PNGs / text placed while panels are selected are clipped to them** — you can still move, scale, rotate and flip
      them, but they never show outside those panels (*Layer ▸ Release Clip* frees them, *Clip to Selection* re-clips).
+   - **Take a logo out of a sticker layer**: box (`M`) or lasso (`L`) round it, press `V` and drag - it becomes its own
+     sticker (Alt+drag = a copy).
    - Marquee (rectangle / ellipse) and lasso selections, *Select ▸ Grow / Shrink / Feather / Inverse*, marching ants,
      a dimmed veil outside the selection, copy / paste / **paste in place**, **Layer via Copy** (`Ctrl+J`).
    - Soft brushes (hardness), gradients (to background colour or to transparent), template-aware bucket fill,
@@ -107,6 +131,10 @@ A desktop application in Python (PySide6) that automates the creation and instal
      - **🏷 Stickers** makes logos, numbers or names with a transparent background (Nano Banana 3). Each sticker is
        its own layer in *STICKERS & DECALS* that you can move anywhere, so only the logo itself gets the glossy
        sticker finish in game - the matte / metallic / chrome paint around it keeps its own.
+   - **Chrome from an AI livery**: ask the AI for *white where the chrome goes*, then *Livery ▸ Make Colour Chrome…*
+     turns the white into a Chrome layer (pick a tint for gold / yellowed chrome). **Weathered chrome** (ticked by
+     itself when the livery has pale scuffs) turns those scuffs into darker, tarnished chrome instead of white paint
+     flakes; rust and dirt stay as paint.
    - **Apply as New Version** adds `vN (Hand-painted)` and keeps you in the editor; re-opening that version restores all
      layers. Installing / exporting with unapplied edits asks whether to apply them first.
    - **Save your work** with *File ▸ Save Project* (`Ctrl+S`) or *Save Project As* (`Ctrl+Shift+S`), and open it again
@@ -174,12 +202,15 @@ A livery override only replaces the textures listed in the car XML. Anything not
 
 | Texture name | What it is | Size / format |
 |---|---|---|
-| `WHEELDIFF` | rim colour (`rim_diff`) | 1024², DXT1 + mips |
+| `WHEELDIFF` | rim colour (`rim_diff`) | 1024², DXT1 + mips (Reiza's own: DXT5, spoke holes in alpha) |
 | `WHEELBLURDIFF` | rim when spinning fast (`rim_blur_diff`) | 1024², DXT5 + mips |
+| `TIREDIFF` | tyre sidewall branding (`tire_diff`) | 1024², DXT1 + mips |
 | `WHEELSPEC`, `WHEELBLURSPEC` | rim reflections (not edited by the studio) | 1024² |
 
-So: either pick a **Base Livery** whose rims you like (section 4), or paint `WHEELDIFF`/`WHEELBLURDIFF`
-in the **Wheels / Rims** tab. You need the rim textures from the car's template pack as the starting point.
+So: either pick a **Base Livery** whose rims you like (section 4), or paint the rim in the **Wheels / Rims** tab
+(`src/core/rims.py`); the blur texture is made from it. You need the rim texture from the car's template pack as the
+starting point - for the Ginetta G40 that's `Wheel Rim/example-gin_g40_wheel_diff.dds` (or the PSD next to it), plus
+optionally `example-gin_g40_wheel_blur_diff.dds` for the blur. The `spec` files aren't used.
 
 ## 🖌 Paint Editor shortcuts
 
@@ -215,6 +246,18 @@ What the install does for a loaded livery:
 - When the body changes, its original **paint-fx mask (alpha)** is kept, so matte / chrome / gloss areas stay as they
   were. Pick a Gloss level after loading if you *want* to replace it with one flat level.
 - Install to a different slot or car = a fresh copy; the original livery is left untouched.
+
+### Starting from a stock AMS2 livery
+
+**📂 Load Livery to Edit…** → *Stock AMS2 livery* → pick the car, click a picture, **Load**. It opens with its menu
+picture, base livery (finish), rims / tyres and extras such as a windscreen banner, and goes to its own ID when that slot
+is free, else to the car's first free one. Install makes it a normal custom livery.
+
+- The game's files are only read, never changed (`src/core/stock_liveries.py`).
+- About 1 in 10 use a special paint that custom liveries can't pick: the closest base is used and the tab says so. It
+  also lists parts that can't come along (e.g. a rear-window sticker with no custom-livery name).
+- Only cars whose paint is really in your game files are listed.
+- Logos and numbers are part of one flat picture, not separate layers.
 
 ---
 
@@ -465,7 +508,7 @@ Dependencies:
 
 - **Model:** `gemini-nano-banana-2.1` (Nano Banana 2.1). Older configs that still point at
   `gemini-3.1-flash-image` are moved to it automatically; the older models stay in the list as fallbacks.
-- **Thinking:** `high` on every livery / panel / refinement / wheel request (config key `ai_thinking_level`).
+- **Thinking:** `medium` on every livery / panel / refinement request (config key `ai_thinking_level`); rims and helmet / suit use `minimal` (`ai_rim_thinking_level`, `ai_gear_thinking_level`).
 - **Google Search grounding:** Web Search **and** Image Search are switched on for image requests, so the model can
   look up real sponsor logos, team colours and reference photos (config key `ai_search_types`, e.g. `["web", "image"]`,
   `["image"]`, or `[]` to turn it off). Grounded requests are billed separately by Google after the free monthly allowance.

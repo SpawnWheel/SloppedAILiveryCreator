@@ -237,6 +237,57 @@ def split_colour(rgba: np.ndarray, colour: RGB, tolerance: int = 40, softness: i
     return sticker, key
 
 
+# Weathered chrome: pale, greyish marks on the chrome colour (scuffs, chips, wear an AI paints on a white car) are
+# within this distance of the key colour and at most this colourful. Rust (orange / brown) and grime (dark) are not.
+WEAR_RANGE = 130
+WEAR_MAX_SAT = 45
+TARNISH = 1.5      # how much darker a scuff's chrome gets, relative to how much darker than the key colour it is
+TARNISH_FLOOR = 0.3
+
+
+def split_colour_weathered(rgba: np.ndarray, colour: RGB, tolerance: int = 40, softness: int = 30,
+                           wear_range: int = WEAR_RANGE, tarnish: float = TARNISH
+                           ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    split_colour for weathered chrome. Returns (sticker_rgba, key_mask, shade):
+      pale neutral marks (within `wear_range` of the colour, low saturation) become chrome too instead of staying
+      as opaque paint - on mirror chrome, pale paint reads as white plaster flakes, not wear (ginetta_g40_cup,
+      2026-12-21). Rust and dark grime stay as sticker paint.
+      shade  float32 0..1 per pixel: multiply the chrome tint by it. 1 on the clean colour, lower the darker a
+             mark is than the colour - the game makes darker chrome-layer colour darker chrome (SPEC), so the
+             scuffs show as tarnished, duller patches in the chrome.
+    """
+    rgb = rgba[..., :3].astype(np.int16)
+    col = np.array(colour, np.int16)
+    soft = max(1.0, float(softness))
+    dist = np.abs(rgb - col).max(axis=2).astype(np.float32)
+    sat = (rgb.max(axis=2) - rgb.min(axis=2)).astype(np.float32)
+    keep = np.clip((dist - tolerance) / soft, 0, 1)
+    colourful = np.clip((sat - WEAR_MAX_SAT) / 15.0, 0, 1)                  # 1 = rust / paint colour, stays
+    keep_wear = np.maximum(np.clip((dist - wear_range) / soft, 0, 1), colourful)
+    keep = np.minimum(keep, keep_wear)
+    a = rgba[..., 3].astype(np.float32) / 255.0
+    sticker = rgba.copy()
+    sticker[..., 3] = np.clip(rgba[..., 3].astype(np.float32) * keep, 0, 255).astype(np.uint8)
+    key = np.clip((1.0 - keep) * a * 255.0, 0, 255).astype(np.uint8)
+    ratio = rgb.mean(axis=2).astype(np.float32) / max(1.0, float(col.mean()))
+    shade = np.clip(1.0 - tarnish * (1.0 - np.minimum(ratio, 1.0)), TARNISH_FLOOR, 1.0)
+    # only where the chrome shows: under the sticker (letters, logos) the chrome stays clean, so erasing a logo
+    # later doesn't uncover a dark "ghost" of it in the chrome
+    shade = (1.0 - (1.0 - shade) * (key.astype(np.float32) / 255.0)).astype(np.float32)
+    return sticker, key, shade
+
+
+def pale_marks_share(rgba: np.ndarray, colour: RGB, tolerance: int, softness: int) -> float:
+    """Share of the sheet (0..1) that plain split_colour leaves as pale neutral paint - weathering that would show
+    as white flakes on the chrome. Used to suggest the Weathered option."""
+    rgb = rgba[..., :3].astype(np.int16)
+    dist = np.abs(rgb - np.array(colour, np.int16)).max(axis=2)
+    sat = rgb.max(axis=2) - rgb.min(axis=2)
+    pale = (dist > tolerance + softness) & (dist <= WEAR_RANGE) & (sat <= WEAR_MAX_SAT) & (rgba[..., 3] > 127)
+    return float(pale.mean())
+
+
 # ----------------------------------------------------------------------------------------------
 # Pattern dialog
 # ----------------------------------------------------------------------------------------------
@@ -434,6 +485,14 @@ class ColourChromeDialog(QDialog):
         trow.addWidget(self.b_tint)
         trow.addStretch()
         f.addRow("Chrome tint:", trow)
+        self.chk_weathered = QCheckBox("Weathered chrome")
+        self.chk_weathered.setToolTip("Pale scuffs and chips on the chrome become darker, tarnished chrome instead "
+                                      "of white paint. Rust and dirt stay as they are.")
+        # ticked by itself when the livery has pale scuffs that would otherwise show as white flakes in game
+        p = self.params(weathered=False)
+        self.chk_weathered.setChecked(pale_marks_share(self._small, p["colour"], p["tolerance"], p["softness"])
+                                      > 0.003)
+        f.addRow("", self.chk_weathered)
         v.addLayout(f)
 
         self.preview = QLabel()
@@ -453,6 +512,7 @@ class ColourChromeDialog(QDialog):
             wdg.valueChanged.connect(self._update)
         self.b_key.changed.connect(self._update)
         self.b_tint.changed.connect(self._update)
+        self.chk_weathered.toggled.connect(self._update)
         self._update()
 
     def _use_fg(self):
@@ -460,21 +520,28 @@ class ColourChromeDialog(QDialog):
         self.b_key._paint()
         self._update()
 
-    def params(self) -> Dict:
+    def params(self, weathered: Optional[bool] = None) -> Dict:
+        if weathered is None:
+            weathered = self.chk_weathered.isChecked()
         return dict(colour=self.b_key.colour.getRgb()[:3], tolerance=self.sp_tol.value(),
-                    softness=self.sp_soft.value(), tint=self.b_tint.colour.getRgb()[:3])
+                    softness=self.sp_soft.value(), tint=self.b_tint.colour.getRgb()[:3], weathered=weathered)
 
     def _update(self, *_):
         from src.ui.qt_image import numpy_rgba_to_qimage
 
         p = self.params()
-        sticker, key = split_colour(self._small, p["colour"], p["tolerance"], p["softness"])
+        if p["weathered"]:
+            sticker, key, shade = split_colour_weathered(self._small, p["colour"], p["tolerance"], p["softness"])
+        else:
+            sticker, key = split_colour(self._small, p["colour"], p["tolerance"], p["softness"])
+            shade = np.ones(key.shape, np.float32)
         h, w = key.shape
         # chrome areas drawn as a bright diagonal sheen in the tint colour, so they read as "chrome" in the preview
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
         sheen = 0.55 + 0.45 * np.sin((xx + yy) / 9.0)
         tint = np.array(p["tint"], np.float32)
         chrome = np.clip(tint[None, None, :] * (0.55 + 0.45 * sheen[..., None]) + 40 * sheen[..., None], 0, 255)
+        chrome *= shade[..., None]   # tarnished scuffs show darker
         a = sticker[..., 3:4].astype(np.float32) / 255.0
         rgb = sticker[..., :3].astype(np.float32) * a + chrome * (1 - a)
         out = np.dstack([rgb.astype(np.uint8), np.full((h, w), 255, np.uint8)])

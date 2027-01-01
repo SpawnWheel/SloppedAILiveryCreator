@@ -28,6 +28,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from src.core.ai_costs import costs
 from src.utils.constants import PREVIEW_HEIGHT, PREVIEW_WIDTH
 
 # Where the car sits on the canvas (fractions of the canvas). Matches the framing of the side-profile
@@ -854,6 +855,8 @@ def gemini_locate_car(img: Image.Image, api_key: str, models: Optional[List[str]
                     resp = client.models.generate_content(
                         model=model, contents=[part, prompt], config=types.GenerateContentConfig(**kwargs)
                     )
+                    costs.doing("screenshot: find the car")
+                    costs.content(model, resp)
                     text = getattr(resp, "text", None) or ""
                     if text.strip():
                         return text
@@ -1076,6 +1079,8 @@ def gemini_green_screen_matte(src: Image.Image, api_key: str, models: Optional[L
         if any(m in msg for m in AIEngine._FATAL_ERROR_MARKERS):
             raise RuntimeError(f"Gemini rejected the API key: {msg[:160]}") from e
         raise RuntimeError(f"{model}: {msg[:160]}") from e
+    costs.doing("screenshot: cut out the car")
+    costs.content(model, resp)
     thoughts, texts, images = _response_parts(resp)
     if thoughts:
         log.line("model's thinking:\n" + "\n".join(thoughts)[:6000] + "\n")

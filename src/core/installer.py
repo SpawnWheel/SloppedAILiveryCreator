@@ -4,6 +4,7 @@ AMS2 Livery Installer with auto-discovery, timestamped backups, and one-click ro
 
 import datetime
 import os
+import re
 import shutil
 from pathlib import Path, PureWindowsPath
 from typing import Dict, Iterable, List, Optional, Tuple
@@ -12,6 +13,7 @@ from PIL import Image
 from src.core.config import config
 from src.core.dds_converter import DDSConverter
 from src.core.image_processor import ImageProcessor
+from src.core.rims import has_holes
 from src.core.xml_manager import XMLManager
 from src.core.car_profile import CarProfile, load_car_profile
 from src.utils.constants import (
@@ -101,12 +103,13 @@ class LiveryInstaller:
         skip: Iterable[str] = (),
         body_alpha: Optional[Image.Image] = None,
         finish_textures: Optional[Dict[str, Image.Image]] = None,
+        raw_textures: Optional[Dict[str, bytes]] = None,
     ) -> Dict[str, Path]:
         """
         Builds every DDS for one livery into `skin_dir` and returns {TEXTURE_NAME or 'PREVIEW': path}.
           BODY          -> body.dds (4096, BC3/DXT5 + mips, alpha = finish / paint fx)
           PREVIEW       -> preview.dds (2048x768, BC3/DXT5 - transparent background kept)
-          WHEELDIFF     -> wheel_diff.dds (1024, BC1/DXT1 + mips)
+          WHEELDIFF     -> wheel_diff.dds (1024, BC3/DXT5 + mips with see-through spoke holes, else BC1/DXT1)
           WHEELBLURDIFF -> wheel_blur_diff.dds (1024, BC3/DXT5 + mips)
         finish_type "__preserve__" keeps the incoming alpha channel untouched.
         body_alpha: take the BODY alpha (paint fx mask) from this image instead of the gloss level - used
@@ -115,6 +118,7 @@ class LiveryInstaller:
         finish_textures: {'SPEC': img, 'FRESNEL': img} chrome / sticker maps (src/core/finish_maps.py)
           SPEC          -> body_spec.dds (4096, BC3/DXT5 + mips)
           FRESNEL       -> body_fresnel.dds (4096, BC1/DXT1 + mips, black = chrome)
+        raw_textures: {NAME: DDS bytes} written unchanged (extras of a stock livery) unless built above
         """
         skin_dir.mkdir(parents=True, exist_ok=True)
         out: Dict[str, Path] = {}
@@ -152,11 +156,15 @@ class LiveryInstaller:
             if spec is None:
                 continue
             tex = ImageProcessor.resize_texture(img.convert("RGBA"), spec["size"])
-            if spec["format"].startswith("BC1"):
-                tex = ImageProcessor.flatten_on(tex)
+            fmt = spec["format"]
+            if fmt.startswith("BC1"):
+                if has_holes(tex):
+                    fmt = "BC3_UNORM"   # see-through spoke holes need real alpha, like Reiza's own rim textures
+                else:
+                    tex = ImageProcessor.flatten_on(tex)
             out[name.upper()] = DDSConverter.convert_image_to_dds(
                 image=tex, output_dir=skin_dir, base_filename=spec["file"],
-                format_type=spec["format"], generate_mipmaps=True,
+                format_type=fmt, generate_mipmaps=True,
             )
 
         for name, img in (finish_textures or {}).items():
@@ -170,6 +178,14 @@ class LiveryInstaller:
                 image=tex, output_dir=skin_dir, base_filename=spec["file"],
                 format_type=spec["format"], generate_mipmaps=True,
             )
+
+        for name, data in (raw_textures or {}).items():
+            name = name.upper()
+            if name in out or name in skip or not re.fullmatch(r"[A-Z0-9_]+", name):
+                continue
+            path = skin_dir / f"{FINISH_TEXTURE_SPECS.get(name, {}).get('file', name.lower())}.dds"
+            path.write_bytes(data)
+            out[name] = path
         return out
 
     @staticmethod
@@ -387,6 +403,7 @@ class LiveryInstaller:
         skin_folder: Optional[str] = None,
         report: Optional[dict] = None,
         finish_textures: Optional[Dict[str, Image.Image]] = None,
+        raw_textures: Optional[Dict[str, bytes]] = None,
     ) -> Tuple[Path, Optional[Path]]:
         """
         Full installation:
@@ -404,6 +421,7 @@ class LiveryInstaller:
                           livery's own folder, see reusable_folder(). Default: <team>_<driver>_<id>.
           report          if given, filled with {"built": [...], "kept": [...], "removed": [...]}.
         finish_textures   {'SPEC': img, 'FRESNEL': img} for chrome liveries (see build_livery_assets).
+        raw_textures      {NAME: DDS bytes} written unchanged - extras of a stock livery (spec map, banner, ...).
 
         Returns: (installed_dir_path, backup_path_or_none)
         """
@@ -434,6 +452,7 @@ class LiveryInstaller:
             skip=keep.keys(),
             body_alpha=body_alpha,
             finish_textures=finish_textures,
+            raw_textures=raw_textures,
         )
 
         xml_path = LiveryInstaller.get_car_xml_path(car_folder_name)

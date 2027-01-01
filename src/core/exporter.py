@@ -29,11 +29,14 @@ class LiveryExporter:
         extra_textures: Optional[Dict[str, Image.Image]] = None,
         finish_textures: Optional[Dict[str, Image.Image]] = None,
         gear_textures: Optional[Dict[str, Image.Image]] = None,
+        raw_textures: Optional[Dict[str, bytes]] = None,
+        body_alpha: Optional[Image.Image] = None,
     ) -> Path:
         """
         Creates a distributable ZIP: body/preview (+ wheel) DDS files, the car XML override and a README.
         The archive mirrors the game folder structure so it can be extracted straight into AMS2.
         gear_textures: {driver_gear slot key: image} - helmet / suit, written as HELMET_OVERRIDE / OUTFIT_OVERRIDE.
+        raw_textures / body_alpha: as in LiveryInstaller.install_livery (a livery opened from the game).
         """
         from src.core import driver_gear
         from src.core.installer import LiveryInstaller
@@ -53,6 +56,8 @@ class LiveryExporter:
                 custom_preview_image=custom_preview_image,
                 extra_textures=extra_textures,
                 finish_textures=finish_textures,
+                raw_textures=raw_textures,
+                body_alpha=body_alpha,
             )
 
             xml_file = tmp_path / f"{car_folder_name}.xml"
@@ -78,8 +83,8 @@ class LiveryExporter:
             snippet = xml_file.read_text(encoding="utf-8")[block_start:].split("</USER_OVERRIDES>")[0].rstrip()
 
             wheels_line = ""
-            if any(n.startswith("WHEEL") for n in built):
-                wheels_line = "Includes custom wheel rim textures.\n"
+            if any(n.startswith(("WHEEL", "TIRE")) for n in built):
+                wheels_line = "Includes custom wheel rim / tyre textures.\n"
             if "FRESNEL" in built:
                 wheels_line += "Includes chrome maps (SPEC + FRESNEL).\n"
             if gear:
